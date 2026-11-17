@@ -1,0 +1,87 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import http from 'node:http';
+import { randomUUID } from 'node:crypto';
+
+async function availablePort() {
+  const server = net.createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const port = server.address().port; await new Promise(resolve => server.close(resolve)); return port;
+}
+async function until(check, timeout = 7000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) { if (await check()) return; await new Promise(r => setTimeout(r, 40)); }
+  throw new Error('Timed out waiting for expected state.');
+}
+
+test('companion persists a mixed lineup, streams ranges and protects local commands', async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'booth-test-'));
+  const port = await availablePort();
+  const process = spawn(globalThis.process.execPath, ['server.mjs'], { cwd: new URL('..', import.meta.url), env: { ...globalThis.process.env, PORT: String(port), BOOTH_DATA_DIR: dataDir, BOOTH_NO_MEDIA: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(async () => {
+    process.kill('SIGTERM'); await once(process, 'exit');
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${port}`;
+  await until(async () => { try { return (await fetch(`${base}/api/bootstrap`)).ok; } catch { return false; } });
+  const boot = await (await fetch(`${base}/api/bootstrap`)).json();
+  assert.deepEqual(Object.keys(boot).sort(), ['engine', 'lineup', 'token']);
+  const owner = randomUUID();
+  const headers = { 'Content-Type': 'application/json', 'X-Booth-Token': boot.token, 'X-Booth-Owner': owner };
+  const request = (url, method, value, extra = {}) => fetch(base + url, { method, headers: { ...headers, ...extra }, body: value === undefined ? undefined : JSON.stringify(value) });
+  assert.equal((await fetch(base + '/')).status, 200);
+  assert.match(await (await fetch(base + '/')).text(), /href="booth\/"/);
+  const canonical = await fetch(base + '/booth', { redirect: 'manual' });
+  assert.equal(canonical.status, 308); assert.equal(canonical.headers.get('Location'), '/booth/');
+  const page = await (await fetch(base + '/booth/')).text();
+  assert.match(page, /src="\.\/app\.mjs"/); assert.match(page, /href="\.\/style\.css"/);
+  for (const asset of ['app.mjs', 'style.css', 'core.mjs', 'audio-player.mjs', 'sendspin.mjs', 'booth-logo.svg']) {
+    const response = await fetch(base + '/booth/' + asset);
+    assert.equal(response.status, 200, asset); await response.arrayBuffer();
+  }
+  assert.equal((await fetch(base + '/booth/api/bootstrap')).status, 200);
+  assert.equal((await fetch(base + '/booth/server.mjs')).status, 404);
+  assert.equal((await fetch(base + '/booth/.data/music-assistant.json')).status, 404);
+  assert.equal((await fetch(base + '/booth/music-assistant-trial/.data/music-assistant-before-lan.tar')).status, 404);
+  const connection = await (await request('/booth/api/engine/connect', 'POST', {})).json();
+  assert.equal(new URL(new URL(connection.url).searchParams.get('return_url')).pathname, '/booth/api/engine/callback');
+  assert.equal((await fetch(base + '/api/bootstrap', { headers: { Origin: 'https://evil.test' } })).status, 403);
+  const badHostStatus = await new Promise((resolve, reject) => {
+    http.get(base + '/api/bootstrap', { headers: { Host: 'evil.test' } }, response => { response.resume(); resolve(response.statusCode); }).on('error', reject);
+  });
+  assert.equal(badHostStatus, 403);
+  assert.equal((await fetch(base + '/api/lease', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+  assert.equal((await request('/api/engine/command', 'POST', { command: 'pause' })).status, 409);
+  assert.equal((await request('/api/lease', 'POST', { id: owner })).status, 200);
+  assert.equal((await request('/api/lease', 'POST', { id: randomUUID() })).status, 409);
+  const upload = await fetch(base + '/api/audio', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream', 'X-Filename': 'mix.mp3' }, body: Buffer.from('0123456789') });
+  assert.equal(upload.status, 201); const file = await upload.json();
+  assert.equal((await fetch(base + '/api/audio', { method: 'POST', headers: { ...headers, 'X-Filename': 'mix.html' }, body: '<script>' })).status, 400);
+  const range = await fetch(base + '/audio/' + file.file, { headers: { Range: 'bytes=3-6' } });
+  assert.equal(range.status, 206); assert.equal(range.headers.get('content-range'), 'bytes 3-6/10'); assert.equal(await range.text(), '3456');
+  assert.equal((await fetch(base + '/audio/' + file.file, { headers: { Range: 'bytes=99-' } })).status, 416);
+  assert.equal((await fetch(base + '/.data/lineup.json')).status, 404);
+  const sets = [
+    { id: randomUUID(), dj: '<DJ>', title: 'Sunset', source: 'spotify', url: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M', finalTrack: '' },
+    { id: randomUUID(), dj: 'YouTube DJ', title: '', source: 'youtube', url: 'https://music.youtube.com/playlist?list=PLabcdefghijklmno' },
+    { id: randomUUID(), dj: 'Mix DJ', title: '', source: 'file', ...file },
+  ];
+  assert.equal((await request('/api/lineup', 'PUT', { revision: 0, sets })).status, 200);
+  assert.equal((await request('/api/lineup', 'PUT', { revision: 0, sets: [] })).status, 409);
+  const saved = JSON.parse(await readFile(path.join(dataDir, 'lineup.json'), 'utf8'));
+  assert.equal(saved.sets.length, 3); assert.equal(saved.sets[0].dj, '<DJ>');
+  assert.equal((await request('/api/lineup', 'PUT', { revision: 1, sets: sets.toReversed() })).status, 200);
+  const idle = await request('/api/engine/command', 'POST', { command: 'pause' });
+  assert.equal(idle.status, 502); assert.match((await idle.json()).error, /Start a DJ set first/);
+  for (const legacy of ['/api/spotify', '/api/soloist/start']) assert.equal((await request(legacy, 'POST', {})).status, 404, legacy);
+  const abortEvents = new AbortController();
+  const events = await fetch(base + '/api/events', { signal: abortEvents.signal });
+  let received = '';
+  for await (const chunk of events.body) { received += new TextDecoder().decode(chunk); if (received.includes('\n\n')) break; }
+  assert.match(received, /^event: engine\n/); abortEvents.abort();
+});

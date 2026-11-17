@@ -2,6 +2,7 @@
 <html>
 
 <head>
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
     html {
@@ -32,6 +33,19 @@
       margin-top: -50%;
       margin-left: -50%;
     }
+
+    .booth-link {
+      position: fixed;
+      right: 28px;
+      bottom: 24px;
+      color: #262626;
+      font: 14px/1.4 system-ui, sans-serif;
+      text-decoration: none;
+    }
+
+    .booth-link:hover, .booth-link:focus-visible {
+      text-decoration: underline;
+    }
   </style>
   <title>La Trappe</title>
 </head>
@@ -39,6 +53,8 @@
 <body>
 
   <div class="shadow"><img class="logo" src="img/home_trappe_bg.jpg" /></div>
+
+  <a class="booth-link" href="booth/">The Booth ↗</a>
 
 </body>
 
