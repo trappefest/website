@@ -22,7 +22,7 @@ async function until(check, timeout = 7000) {
 test('companion persists a mixed lineup, streams ranges and protects local commands', async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'booth-test-'));
   const port = await availablePort();
-  const process = spawn(globalThis.process.execPath, ['server.mjs'], { cwd: new URL('..', import.meta.url), env: { ...globalThis.process.env, PORT: String(port), BOOTH_DATA_DIR: dataDir, BOOTH_NO_MEDIA: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const process = spawn(globalThis.process.execPath, ['server.mjs'], { cwd: new URL('..', import.meta.url), env: { ...globalThis.process.env, PORT: String(port), BOOTH_DATA_DIR: dataDir, BOOTH_OFFLINE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(async () => {
     process.kill('SIGTERM'); await once(process, 'exit');
     await rm(dataDir, { recursive: true, force: true });
@@ -30,7 +30,7 @@ test('companion persists a mixed lineup, streams ranges and protects local comma
   const base = `http://127.0.0.1:${port}`;
   await until(async () => { try { return (await fetch(`${base}/api/bootstrap`)).ok; } catch { return false; } });
   const boot = await (await fetch(`${base}/api/bootstrap`)).json();
-  assert.deepEqual(Object.keys(boot).sort(), ['engine', 'lineup', 'token']);
+  assert.deepEqual(Object.keys(boot).sort(), ['deck', 'engine', 'lineup', 'offline', 'token']);
   const owner = randomUUID();
   const headers = { 'Content-Type': 'application/json', 'X-Booth-Token': boot.token, 'X-Booth-Owner': owner };
   const request = (url, method, value, extra = {}) => fetch(base + url, { method, headers: { ...headers, ...extra }, body: value === undefined ? undefined : JSON.stringify(value) });
@@ -40,7 +40,7 @@ test('companion persists a mixed lineup, streams ranges and protects local comma
   assert.equal(canonical.status, 308); assert.equal(canonical.headers.get('Location'), '/booth/');
   const page = await (await fetch(base + '/booth/')).text();
   assert.match(page, /src="\.\/app\.mjs"/); assert.match(page, /href="\.\/style\.css"/);
-  for (const asset of ['app.mjs', 'style.css', 'core.mjs', 'audio-player.mjs', 'sendspin.mjs', 'booth-logo.svg']) {
+  for (const asset of ['app.mjs', 'style.css', 'core.mjs', 'file-deck.mjs', 'booth-logo.svg']) {
     const response = await fetch(base + '/booth/' + asset);
     assert.equal(response.status, 200, asset); await response.arrayBuffer();
   }
@@ -66,6 +66,10 @@ test('companion persists a mixed lineup, streams ranges and protects local comma
   assert.equal(range.status, 206); assert.equal(range.headers.get('content-range'), 'bytes 3-6/10'); assert.equal(await range.text(), '3456');
   assert.equal((await fetch(base + '/audio/' + file.file, { headers: { Range: 'bytes=99-' } })).status, 416);
   assert.equal((await fetch(base + '/.data/lineup.json')).status, 404);
+  assert.equal((await fetch(base + '/booth/audio/booth-soundcheck.wav')).status, 200);
+  for (const outside of ['/offline/youtube/..%2Flineup.json', '/offline/youtube/../offline.json', '/offline/youtube/missingvid1.m4a', '/booth/offline/youtube/abc.html']) {
+    assert.equal((await fetch(base + outside)).status, 404, outside);
+  }
   const sets = [
     { id: randomUUID(), dj: '<DJ>', title: 'Sunset', source: 'spotify', url: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M', finalTrack: '' },
     { id: randomUUID(), dj: 'YouTube DJ', title: '', source: 'youtube', url: 'https://music.youtube.com/playlist?list=PLabcdefghijklmno' },
@@ -78,7 +82,25 @@ test('companion persists a mixed lineup, streams ranges and protects local comma
   assert.equal((await request('/api/lineup', 'PUT', { revision: 1, sets: sets.toReversed() })).status, 200);
   const idle = await request('/api/engine/command', 'POST', { command: 'pause' });
   assert.equal(idle.status, 502); assert.match((await idle.json()).error, /Start a DJ set first/);
-  for (const legacy of ['/api/spotify', '/api/soloist/start']) assert.equal((await request(legacy, 'POST', {})).status, 404, legacy);
+  assert.equal(boot.offline.spotifyWeb.redirectUri, `http://127.0.0.1:${port}/booth/api/spotify/callback`);
+  assert.equal(boot.offline.spotifyWeb.connected, false);
+  assert.equal((await fetch(base + '/api/spotify/connect', { method: 'POST', body: '{}' })).status, 403, 'needs the page token');
+  const login = await (await request('/api/spotify/connect', 'POST', { clientId: 'abcdef0123456789abcdef0123456789' })).json();
+  assert.match(login.url, /^https:\/\/accounts\.spotify\.com\/authorize\?/);
+  // Spotify sends the browser back from its own site: allowed for this one page only, and checked.
+  const back = await fetch(base + '/booth/api/spotify/callback?state=forged&code=x', { redirect: 'manual', headers: { 'Sec-Fetch-Site': 'cross-site' } });
+  assert.equal(back.status, 200);
+  assert.match(await back.text(), /http-equiv="refresh" content="0;url=\/booth\/#spotify-error=/, 'moves on from Booth’s own address');
+  assert.equal((await fetch(base + '/api/bootstrap', { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  for (const legacy of ['/api/spotify', '/api/soloist/start', '/api/engine/prepare']) assert.equal((await request(legacy, 'POST', {})).status, 404, legacy);
+  assert.equal((await request('/api/engine/report', 'POST', { seq: 'x', index: 0 })).status, 400);
+  assert.equal((await request('/api/engine/report', 'POST', { seq: 1, index: 0, position: 1, state: 'playing' })).status, 200);
+  assert.equal((await request('/api/engine/report', 'POST', { seq: 1, index: 0 }, { 'X-Booth-Owner': randomUUID() })).status, 409);
+  const notPrepared = await request('/api/engine/start', 'POST', { setId: sets[1].id });
+  assert.equal(notPrepared.status, 502); assert.match((await notPrepared.json()).error, /not downloaded, and this laptop is offline/);
+  const prepared = await (await fetch(base + '/api/bootstrap')).json();
+  assert.equal(prepared.offline.sets[sets[1].id].label, 'PLAYS ONLINE');
+  assert.equal(prepared.offline.sets[sets[2].id].ready, true);
   const abortEvents = new AbortController();
   const events = await fetch(base + '/api/events', { signal: abortEvents.signal });
   let received = '';

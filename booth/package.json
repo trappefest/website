@@ -1,21 +1,13 @@
 {
   "name": "trappefest-booth",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs",
-    "build": "esbuild node_modules/@sendspin/sendspin-js/dist/index.js --bundle --format=esm --platform=browser --target=chrome120 --outfile=sendspin.mjs"
-  },
-  "dependencies": {
-    "@sendspin/sendspin-js": "6.0.0",
-    "ws": "^8.18.3"
+    "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=20.19.0"
-  },
-  "devDependencies": {
-    "esbuild": "0.27.0"
   }
 }

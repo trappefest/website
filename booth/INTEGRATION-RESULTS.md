@@ -1,5 +1,7 @@
 # Booth integration — 17 November 2026
 
+> **Superseded.** These results describe the earlier Music Assistant playback design. Booth now plays offline: Spotify sets in the Spotify app, and files and downloaded YouTube audio on the Booth page. See README.md.
+
 The existing Booth page now controls Music Assistant and receives audio through
 the official Sendspin JavaScript client. Music Assistant's separate browser player
 is not used for Booth playback. The original design, logo and four saved sets are

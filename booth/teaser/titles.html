@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Booth teaser titles</title>
+<style>
+  :root { --paper:#f3efe5; --orange:#df5734; --deck:#1f251f; --sage:#a6b59b; --mono:'SFMono-Regular',Menlo,monospace; }
+  html, body { margin:0; height:100%; background:var(--deck); color:var(--paper); font-family:-apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif; overflow:hidden; }
+  body { background-image: radial-gradient(ellipse at 20% 15%, #38403288, transparent 60%), radial-gradient(ellipse at 90% 95%, #df573422, transparent 55%); }
+  .stage { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:30px; }
+  .logo { width:300px; color:var(--orange); opacity:0; transform:scale(.55) rotate(-6deg); }
+  .go .logo { animation: pop .8s cubic-bezier(.2,1.5,.4,1) forwards; }
+  .record { transform-box: fill-box; transform-origin:center; }
+  .go .record { animation: spin 1.4s linear infinite; }
+  .go .record.b { animation-duration:1.4s; animation-delay:-.35s; }
+  .title { font-size:58px; font-weight:850; letter-spacing:4px; line-height:1; display:flex; }
+  .title span { display:inline-block; opacity:0; transform:translateY(34px); }
+  .go .title span { animation: rise .5s cubic-bezier(.2,.9,.3,1.2) forwards; }
+  .kicker { font:500 14px var(--mono); letter-spacing:3.5px; color:var(--sage); opacity:0; text-align:center; line-height:1.9; }
+  .go .kicker { animation: fade .6s ease forwards; animation-delay:1.25s; }
+  .tagline { font-size:44px; font-weight:800; letter-spacing:-1.4px; line-height:1.05; text-align:center; opacity:0; transform:translateY(20px); }
+  .go .tagline { animation: rise .6s cubic-bezier(.2,.9,.3,1.1) forwards; animation-delay:.45s; }
+  .tagline em { font-style:normal; color:var(--orange); }
+  .outro .logo { width:210px; }
+  .outro .title { font-size:40px; letter-spacing:3px; }
+  @keyframes pop { to { opacity:1; transform:scale(1) rotate(0); } }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes rise { to { opacity:1; transform:none; } }
+  @keyframes fade { to { opacity:1; } }
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <svg class="logo" viewBox="0 0 240 140" aria-hidden="true">
+    <g stroke-linecap="round" stroke-linejoin="round">
+      <rect x="8" y="15" width="224" height="110" rx="12" fill="none" stroke="currentColor" stroke-width="7"/>
+      <g class="record a"><circle cx="61" cy="70" r="35" fill="currentColor"/><circle cx="61" cy="70" r="11" fill="#1f251f"/><circle cx="61" cy="70" r="3" fill="currentColor"/><path d="M35 65a27 27 0 0 1 20-21M87 75a27 27 0 0 1-20 21" fill="none" stroke="#f3efe5" stroke-width="2.4" opacity=".75"/></g>
+      <g class="record b"><circle cx="179" cy="70" r="35" fill="currentColor"/><circle cx="179" cy="70" r="11" fill="#1f251f"/><circle cx="179" cy="70" r="3" fill="currentColor"/><path d="M153 65a27 27 0 0 1 20-21M205 75a27 27 0 0 1-20 21" fill="none" stroke="#f3efe5" stroke-width="2.4" opacity=".75"/></g>
+      <path transform="translate(0 7.5)" d="M115.8 46.6 133.2 78.4H106.8L124.2 46.6" fill="none" stroke="currentColor" stroke-width="3.2"/>
+    </g>
+  </svg>
+  <div class="title" id="title"></div>
+  <div class="tagline" id="tagline" hidden></div>
+  <div class="kicker" id="kicker"></div>
+</div>
+<script>
+  // #intro or #outro; the film script calls go() once recording has started.
+  const part = location.hash.slice(1) || 'intro';
+  const letters = text => [...text].map((c, i) => `<span style="animation-delay:${.45 + i * .05}s">${c === ' ' ? '&nbsp;' : c}</span>`).join('');
+  document.getElementById('title').innerHTML = letters('THE BOOTH');
+  if (part === 'outro') {
+    document.body.classList.add('outro');
+    const tagline = document.getElementById('tagline');
+    tagline.hidden = false; tagline.innerHTML = 'Your night.<br><em>Your lineup.</em>';
+    document.getElementById('kicker').innerHTML = 'TRAPPEFEST · NYE 2026';
+  } else {
+    document.getElementById('kicker').innerHTML = 'TRAPPEFEST DJ SETS';
+  }
+  window.go = () => document.body.classList.add('go');
+</script>
+</body>
+</html>

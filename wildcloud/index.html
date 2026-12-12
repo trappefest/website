@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wildcloud · Music</title>
+  <meta name="description" content="Music by Wildcloud. The Ascent EP (2026) and I Woke Up single (2025).">
+  <link rel="icon" href="img/favicon.ico" sizes="16x16 32x32 48x48 64x64" type="image/x-icon">
+  <link rel="icon" href="img/favicon.png" sizes="192x192" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@125,800&family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500&family=Instrument+Serif&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css?v=19">
+</head>
+<body>
+
+  <header class="hero">
+    <img class="hero-img" src="img/hero-wc1-v4.jpg" alt="">
+    <h1 class="wordmark">Wildcloud</h1>
+    <div class="hero-grain" aria-hidden="true"></div>
+  </header>
+
+  <main class="wrap">
+
+    <!-- One <section class="release"> per album / EP. Newest first. -->
+    <section class="release" aria-labelledby="the-ascent">
+      <div class="release-head">
+        <img class="cover" src="img/the-ascent.jpg?v=2" alt="The Ascent cover">
+        <div class="release-meta">
+          <p class="kicker">EP · 2026</p>
+          <h2 id="the-ascent">The Ascent</h2>
+          <p class="count">6 tracks · 5 available</p>
+        </div>
+      </div>
+
+      <ol class="tracks">
+        <li class="track" data-src="audio/01-the-signal.mp3" data-duration="191.999975" data-release="The Ascent">
+          <button class="play" type="button" aria-label="Play The Signal"></button>
+          <span class="num">01</span><span class="title">The Signal</span><span class="time">3:11</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+        <li class="track" data-src="audio/03-wanderer.mp3" data-duration="242.468550" data-release="The Ascent">
+          <button class="play" type="button" aria-label="Play Wanderer"></button>
+          <span class="num">02</span><span class="title">Wanderer</span><span class="time">4:02</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+        <li class="track is-unavailable">
+          <button class="play" type="button" aria-label="In the Kingdom of The Crown-Shy — coming soon" disabled></button>
+          <span class="num">03</span><span class="title">In the Kingdom of The Crown-Shy <span class="availability">Coming soon</span></span><span class="time">–</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+        <li class="track" data-src="audio/05-cloudbreak.mp3" data-duration="172.277525" data-release="The Ascent">
+          <button class="play" type="button" aria-label="Play Cloudbreak"></button>
+          <span class="num">04</span><span class="title">Cloudbreak</span><span class="time">2:52</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+        <li class="track" data-src="audio/06-the-summit.mp3" data-duration="182.778750" data-release="The Ascent">
+          <button class="play" type="button" aria-label="Play The Summit"></button>
+          <span class="num">05</span><span class="title">The Summit</span><span class="time">3:02</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+        <li class="track" data-src="audio/07-constellation-bound.mp3" data-duration="291.213025" data-release="The Ascent">
+          <button class="play" type="button" aria-label="Play Constellation Bound"></button>
+          <span class="num">06</span><span class="title">Constellation Bound</span><span class="time">4:51</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+      </ol>
+    </section>
+
+    <section class="release" aria-labelledby="i-woke-up">
+      <div class="release-head">
+        <img class="cover" src="img/i-woke-up.jpg?v=1" alt="I Woke Up cover">
+        <div class="release-meta">
+          <p class="kicker">Single · 2025</p>
+          <h2 id="i-woke-up">I Woke Up</h2>
+          <p class="count">1 track</p>
+        </div>
+      </div>
+
+      <ol class="tracks">
+        <li class="track" data-src="audio/02-i-woke-up.mp3" data-duration="252.447325" data-release="I Woke Up">
+          <button class="play" type="button" aria-label="Play I Woke Up"></button>
+          <span class="num">01</span><span class="title">I Woke Up</span><span class="time">4:12</span>
+          <span class="bar" aria-hidden="true"><span class="fill"></span></span>
+        </li>
+      </ol>
+    </section>
+
+  </main>
+
+  <footer class="foot">Wildcloud</footer>
+
+  <div class="player-dock">
+    <div class="music-player" role="region" aria-label="Wildcloud music player">
+      <div class="now-playing">
+        <span id="current-release" class="kicker">The Ascent</span>
+        <p id="current-title" aria-live="polite">The Signal</p>
+      </div>
+      <div class="transport">
+        <button id="previous" class="skip" type="button" aria-label="Previous track" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14M19 5 8 12l11 7Z"/></svg>
+        </button>
+        <button id="toggle-play" class="play main-play" type="button" aria-label="Play The Signal"></button>
+        <button id="next" class="skip" type="button" aria-label="Next track">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14M5 5l11 7-11 7Z"/></svg>
+        </button>
+      </div>
+      <div class="timeline">
+        <span id="elapsed" class="time">0:00</span>
+        <input id="seek" type="range" min="0" max="191.999" step="0.1" value="0" aria-label="Seek within The Signal" aria-valuetext="0:00 of 3:11" disabled>
+        <span id="duration" class="time">3:11</span>
+      </div>
+      <p id="player-status" class="player-status" role="status"></p>
+    </div>
+  </div>
+
+  <audio id="player" preload="none"></audio>
+  <script src="js/player.js?v=8"></script>
+</body>
+</html>

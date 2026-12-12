@@ -1,5 +1,5 @@
 import { spotifyUri, youtubeSource, moveSet, formatTime } from './core.mjs';
-import { BoothAudio } from './audio-player.mjs';
+import { FileDeck } from './file-deck.mjs';
 
 const pageBase = new URL('./', import.meta.url);
 const endpoint = value => new URL(value.replace(/^\//, ''), pageBase);
@@ -21,7 +21,12 @@ $('volume-icon').innerHTML = icon('volume');
 
 let token, lineup = { revision: 0, sets: [] }, engine = {}, activeId = null;
 let playing = false, busy = false, ownsPlayback = false, currentDuration = 0, scrubbing = false;
-let completed = new Set(), toastTimer, heartbeat, boothAudio, cancelling = false, skipsSeenUntil = 0;
+let completed = new Set(), toastTimer, heartbeat, cancelling = false, skipsSeenUntil = 0;
+let offline = { sets: {}, job: null, musicAssistant: {} }, latestDeck = null, volumeTimer;
+// Local files and downloaded YouTube audio play here; Spotify sets play in the Spotify app.
+const fileDeck = new FileDeck(pageBase, report => {
+  if (ownsPlayback && token) api('/api/engine/report', { method: 'POST', body: JSON.stringify(report) }).catch(() => {});
+});
 const controllerId = crypto.randomUUID();
 const activeSet = () => lineup.sets.find(s => s.id === activeId);
 const autoAdvance = () => $('auto-advance').checked;
@@ -60,8 +65,8 @@ async function saveLineup(sets) {
 
 let lineupRenderKey;
 function renderLineup() {
-  const key = JSON.stringify([lineup.revision, activeId, playing, busy, [...completed], engine.connected, engine.preparation, engine.loadingSetId, engine.skipped?.length]);
-  if (key === lineupRenderKey) return;
+  const key = JSON.stringify([lineup.revision, activeId, playing, busy, [...completed], offline.sets, engine.loadingSetId, engine.skipped?.length]);
+  if (key === lineupRenderKey) return renderEstimates();
   lineupRenderKey = key;
   $('set-count').textContent = String(lineup.sets.length).padStart(2, '0');
   $('lineup-summary').textContent = lineup.sets.length ? `${lineup.sets.length} DJ ${lineup.sets.length === 1 ? 'set' : 'sets'} · Your night, in order.` : 'A little planning. A lot more dancing.';
@@ -69,17 +74,50 @@ function renderLineup() {
   $('add-another').hidden = !lineup.sets.length;
   $('sets').innerHTML = lineup.sets.map((set, i) => {
     const active = set.id === activeId;
-    const preparation = engine.preparation?.find(item => item.setId === set.id && item.sourceKey === JSON.stringify([set.source, set.url, set.file, set.finalTrack]));
-    const ready = engine.connected && !preparation?.error;
+    const readiness = offline.sets[set.id];
     const source = { spotify: 'Spotify', youtube: 'YouTube', file: 'Audio file', soundcheck: 'Sound check' }[set.source];
     const skips = engine.skipped?.filter(skip => skip.setId === set.id).length || 0;
-    const missing = preparation?.unavailable?.length || 0;
+    const missing = readiness?.unavailable?.length || 0;
     const extras = `${missing ? ` · ${missing} UNAVAILABLE` : ''}${skips ? ` · ${skips} SKIPPED` : ''}`;
     return `<article class="set-row${active ? ' active' : ''}" draggable="true" data-id="${set.id}">
       <span class="grip" aria-hidden="true">⠿</span><span class="set-number">${String(i + 1).padStart(2, '0')}</span>
-      <div class="set-copy"><div class="set-title-line"><span class="set-dj">${esc(set.dj)}</span>${active ? '<span class="playing-tag"><i></i> ON THE DECKS</span>' : ''}</div><p class="set-subtitle">${esc(set.title || set.filename || 'A little bit of everything.')}</p><span class="source-badge"><i class="source-dot ${set.source}"></i>${source}</span><span class="set-readiness">${set.id === engine.loadingSetId ? 'GETTING READY…' : completed.has(set.id) ? 'PLAYED' : preparation?.error ? 'NEEDS ATTENTION' : preparation?.count ? `${preparation.count} ${preparation.count === 1 ? 'TRACK' : 'TRACKS'}` : ready ? 'READY TO CHECK' : 'CONNECT PLAYER'}${extras}</span></div>
+      <div class="set-copy"><div class="set-title-line"><span class="set-dj">${esc(set.dj)}</span>${active ? '<span class="playing-tag"><i></i> ON THE DECKS</span>' : ''}</div><p class="set-subtitle">${esc(set.title || set.filename || 'A little bit of everything.')}</p><span class="source-badge"><i class="source-dot ${set.source}"></i>${source}</span><span class="set-readiness${readiness?.ready ? ' ready' : ''}">${set.id === engine.loadingSetId ? 'GETTING READY…' : completed.has(set.id) ? 'PLAYED' : esc(readiness?.label || '')}${extras}</span><span class="set-eta" data-eta="${set.id}"></span></div>
       <div class="set-actions"><div class="row-move"><button data-action="up" aria-label="Move ${esc(set.dj)} up" ${i === 0 ? 'disabled' : ''}>↑</button><button data-action="down" aria-label="Move ${esc(set.dj)} down" ${i === lineup.sets.length - 1 ? 'disabled' : ''}>↓</button></div><button class="row-edit" data-action="edit" aria-label="Edit ${esc(set.dj)}" title="${active ? 'Finish this set before editing' : 'Edit set'}" ${active ? 'disabled' : ''}>⋯</button><button class="row-play" data-action="play" aria-label="${active && playing ? 'Pause' : 'Play'} ${esc(set.dj)}" ${busy ? 'disabled' : ''}>${icon(active && playing ? 'pause' : 'play')}</button></div></article>`;
   }).join('');
+  renderEstimates();
+}
+// Start times change every minute; only their text is updated, so buttons are never replaced under the pointer.
+function renderEstimates() {
+  const eta = estimates();
+  for (const element of document.querySelectorAll('[data-eta]')) {
+    const text = eta.has(element.dataset.eta) ? `Estimated start time: ${eta.get(element.dataset.eta) || 'unknown'}` : '';
+    if (element.textContent !== text) element.textContent = text;
+    element.hidden = !text;
+  }
+}
+
+// When each upcoming set should start: now, plus what is left of the current set,
+// plus the length of every set before it, plus a break between each pair of sets.
+const clock = time => {
+  const at = new Date(time), today = new Date();
+  const days = Math.round((new Date(at).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
+  return at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) + (days === 1 ? ' tomorrow' : days > 1 ? ` in ${days} days` : '');
+};
+function estimates() {
+  const result = new Map(), sets = lineup.sets, now = Date.now(), gap = (engine.breakSeconds || 0) * 1000;
+  const current = sets.findIndex(s => s.id === activeId);
+  let at, from;
+  if (current < 0) { at = now; from = 0; } // Nothing on the decks yet: as if the first set started now.
+  else if (engine.phase === 'break') { at = engine.breakUntil; from = current + 1; }
+  else if (engine.phase === 'finished') { at = now + gap; from = current + 1; }
+  else { at = Number.isFinite(engine.setRemaining) ? now + engine.setRemaining * 1000 + gap : null; from = current + 1; }
+  for (let i = from; i < sets.length; i++) {
+    // Rounded to the minute it is shown in, so rows only redraw when the time changes.
+    result.set(sets[i].id, at ? clock(at) : null);
+    const length = offline.sets[sets[i].id]?.duration;
+    at = at && length ? at + length * 1000 + gap : null;
+  }
+  return result;
 }
 
 function renderPlayback() {
@@ -88,7 +126,9 @@ function renderPlayback() {
   const next = set ? lineup.sets[index + 1] : lineup.sets[0];
   document.querySelector('.deck').classList.toggle('is-playing', playing);
   const loadingSet = lineup.sets.find(s => s.id === engine.loadingSetId);
-  $('deck-status').textContent = loadingSet ? `GETTING ${loadingSet.dj.toUpperCase()} READY` : busy || engine.phase === 'loading' ? 'GETTING THE MUSIC READY' : set ? playing ? 'LIVE FROM THE BOOTH' : engine.phase === 'finished' ? 'SET FINISHED' : engine.phase === 'stopped' ? 'STOPPED · PLAY TO RESTART THIS SET' : 'TAKING A BREATHER' : 'READY WHEN YOU ARE';
+  const onBreak = engine.phase === 'break';
+  $('deck-status').textContent = onBreak ? `BREAK · ${(next?.dj || 'NEXT DJ').toUpperCase()} IN ${formatTime(Math.max(0, (engine.breakUntil - Date.now()) / 1000))}`
+    : loadingSet ? `GETTING ${loadingSet.dj.toUpperCase()} READY` : busy || engine.phase === 'loading' ? 'GETTING THE MUSIC READY' : set ? playing ? 'LIVE FROM THE BOOTH' : engine.phase === 'finished' ? 'SET FINISHED' : engine.phase === 'stopped' ? 'STOPPED · PLAY TO RESTART THIS SET' : engine.phase === 'error' && engine.resumable ? 'STOPPED · PLAY TO PICK UP WHERE IT LEFT OFF' : 'TAKING A BREATHER' : 'READY WHEN YOU ARE';
   $('source-label').textContent = set ? ({spotify:'SPOTIFY',youtube:'YOUTUBE',file:'LOCAL AUDIO',soundcheck:'SOUND CHECK'})[set.source] : 'THE BOOTH / 01';
   $('now-dj').textContent = set ? set.dj : 'Your night. Your lineup.';
   $('now-title').textContent = set ? set.title || set.filename || 'Good music, good company.' : 'Add the first DJ to get things rolling.';
@@ -97,8 +137,8 @@ function renderPlayback() {
   $('spotify-cover').hidden = true;
   // While a DJ set loads, the main button cancels it — even during this page's own request.
   $('play-pause').innerHTML = icon(loadingSet ? 'stop' : playing ? 'pause' : 'play');
-  $('play-pause').setAttribute('aria-label', loadingSet ? `Cancel loading ${loadingSet.dj}` : playing ? 'Pause' : 'Play');
-  $('play-pause').title = loadingSet ? 'Cancel loading' : '';
+  $('play-pause').setAttribute('aria-label', loadingSet ? `Cancel loading ${loadingSet.dj}` : onBreak ? 'Start the next DJ now' : playing ? 'Pause' : 'Play');
+  $('play-pause').title = loadingSet ? 'Cancel loading' : onBreak ? 'Start the next DJ now' : '';
   $('play-pause').disabled = loadingSet ? !ownsPlayback || cancelling : busy || !ownsPlayback || (!set && !lineup.sets.length);
   const hasTracks = engine.trackCount > 1;
   $('prev-track').disabled = busy || !ownsPlayback || !hasTracks;
@@ -115,9 +155,9 @@ const command = (command, value) => api('/api/engine/command', { method: 'POST',
 function applyEngine(value) {
   engine = value; activeId = engine.setId; playing = engine.phase === 'playing';
   completed = new Set(engine.completed || []);
+  if (document.activeElement !== $('break-seconds')) $('break-seconds').value = engine.breakSeconds ?? 0;
   if (engine.error) showError(engine.error);
   showSkips();
-  if (engine.phase === 'error') boothAudio?.disconnect();
   updateProgress(engine.position || 0, engine.duration || 0);
   renderLineup(); renderPlayback(); renderConnection();
 }
@@ -134,47 +174,66 @@ function showSkips() {
   $('skip-notice').hidden = false;
 }
 $('dismiss-skip').onclick = () => $('skip-notice').hidden = true;
-async function claim(takeover = false) {
+async function claimLease(takeover) {
   try {
     await api('/api/lease', { method: 'POST', body: JSON.stringify({ id: controllerId, takeover }) });
     ownsPlayback = true;
   } catch { loseControl(); }
   $('observer').hidden = ownsPlayback;
 }
+async function claim(takeover = false) {
+  const before = ownsPlayback;
+  await claimLease(takeover);
+  if (ownsPlayback && !before) fileDeck.apply(latestDeck); // Pick up whatever should be playing now.
+}
 function loseControl() {
-  ownsPlayback = false; boothAudio?.disconnect(); $('observer').hidden = false; renderPlayback();
+  ownsPlayback = false; fileDeck.release(); $('observer').hidden = false; renderPlayback();
 }
 window.addEventListener('pagehide', () => {
-  clearInterval(heartbeat); boothAudio?.disconnect();
+  clearInterval(heartbeat); fileDeck.release();
   if (ownsPlayback && token) fetch(endpoint('/api/release'), { method: 'POST', keepalive: true,
     headers: { 'X-Booth-Token': token, 'X-Booth-Owner': controllerId } }).catch(() => {});
 });
 $('take-control').onclick = async () => { await claim(true); if (ownsPlayback) toast('You have the decks. Click Play to enable this page’s audio.'); };
 function renderConnection() {
-  const ready = engine.connected;
-  $('connection-button').classList.toggle('ready', ready);
-  $('connection-label').textContent = ready ? 'Player connected' : 'Playback setup';
-  $('spotify-status').textContent = ready ? 'All your sets. One player.' : 'Connect the Booth player.';
-  $('spotify-description').textContent = ready ? 'Spotify, YouTube and your mixes, through Music Assistant.' : 'One connection for the whole lineup.';
-  $('setup-state').textContent = ready ? 'Music Assistant connected. Audio plays on this Booth page.' : 'Connect to your local Music Assistant account.';
-  document.querySelector('.setup-state').classList.toggle('ready', ready);
-  $('setup-spotify').innerHTML = ready ? 'Settings ↗' : 'Set up ↗';
-  $('check-lineup').disabled = !ready || busy || !ownsPlayback;
+  const sets = lineup.sets.map(set => offline.sets[set.id]).filter(Boolean);
+  const ready = sets.filter(item => item.ready).length;
+  const allReady = sets.length > 0 && ready === sets.length;
+  const job = offline.job;
+  $('connection-button').classList.toggle('ready', allReady);
+  $('connection-label').textContent = job ? (job.kind === 'check' ? 'Checking offline…' : 'Preparing offline…')
+    : !sets.length ? 'Offline setup' : allReady ? 'Ready offline' : `${ready} of ${sets.length} ready offline`;
+  $('offline-status').textContent = allReady ? 'Ready for a night with no internet.' : 'Get ready for a night with no internet.';
+  $('offline-description').textContent = sets.length ? `${ready} of ${sets.length} sets ready offline.` : 'Add DJs first, then prepare them here.';
+  $('offline-summary').textContent = allReady ? 'Every set is ready to play offline.' : sets.length ? `${ready} of ${sets.length} sets ready offline. The lineup shows what each one still needs.` : 'Add DJs to the lineup first.';
+  document.querySelector('#setup-dialog .setup-state').classList.toggle('ready', allReady);
+  $('setup-open').innerHTML = allReady ? 'Review ↗' : 'Set up ↗';
+  const ma = offline.musicAssistant || {};
+  $('ma-state').textContent = ma.connected ? 'Music Assistant connected: Spotify playlists can be read.'
+    : ma.configured ? 'Music Assistant is not answering. Start it (bash music-assistant-trial/start.sh) to read Spotify playlists.' : 'Spotify playlists are read through your local Music Assistant. Connect it once.';
+  $('connect-engine').hidden = Boolean(ma.connected);
+  const web = offline.spotifyWeb || {};
+  $('spotify-web-off').hidden = Boolean(web.connected); $('spotify-web-on').hidden = !web.connected;
+  if (web.redirectUri) $('spotify-redirect').textContent = web.redirectUri;
+  if (web.clientId && !$('spotify-client-id').value) $('spotify-client-id').value = web.clientId;
+  $('spotify-web-state').textContent = web.connected ? `Connected. Online, Spotify sets start without the Spotify window.${web.lastError ? ` The last online start didn’t work (${web.lastError}), so Booth used the Spotify app instead.` : ''}` : '';
+  $('job-box').hidden = !job;
+  $('job-label').textContent = job ? `${job.kind === 'check' ? 'Checking' : 'Preparing'}: ${job.label}` : '';
+  $('prepare-offline').disabled = Boolean(job) || !ownsPlayback;
+  $('check-offline').disabled = Boolean(job) || !ownsPlayback;
+  const spotifySets = lineup.sets.filter(set => set.source === 'spotify');
+  $('spotify-list').innerHTML = spotifySets.length ? spotifySets.map(set => `<div class="spotify-row"><span><b>${esc(set.dj)}</b><small>${esc(offline.sets[set.id]?.label || '')}</small></span><button class="text-button" data-open-spotify="${set.id}">Open in Spotify ↗</button></div>`).join('')
+    : '<p class="field-help">No Spotify sets in the lineup.</p>';
 }
-async function enableAudio() {
-  boothAudio ||= new BoothAudio(controllerId, showError);
-  return boothAudio.enable(Number($('volume').value));
-}
-async function startSet(id) {
+// Must run directly in the click: browsers only allow sound after a user gesture.
+function enableAudio() { fileDeck.unlock(Number($('volume').value)); }
+async function startSet(id, { resume = false } = {}) {
   if (busy) return;
   if (!ownsPlayback) return showError('This tab is in view-only mode. Use Take control first.');
-  if (!engine.connected) return $('spotify-dialog').showModal();
-  // Audio unlock runs directly in the click, before network requests.
-  const enabling = enableAudio();
+  enableAudio();
   busy = true; $('error').hidden = true; renderPlayback(); renderLineup();
   try {
-    const playerId = await enabling;
-    applyEngine(await api('/api/engine/start', { method: 'POST', body: JSON.stringify({ setId: id, playerId, autoAdvance: autoAdvance() }) }));
+    applyEngine(await api('/api/engine/start', { method: 'POST', body: JSON.stringify({ setId: id, autoAdvance: autoAdvance(), resume, volume: Number($('volume').value) }) }));
   } catch (error) { reportFailure(error); }
   finally { busy = false; renderPlayback(); renderLineup(); }
 }
@@ -191,21 +250,21 @@ async function cancelLoad() {
 async function togglePlayback() {
   if (engine.loadingSetId) return cancelLoad();
   if (busy || !ownsPlayback) return;
-  if (!activeSet() || ['error', 'finished', 'stopped'].includes(engine.phase)) return startSet(engine.failedSetId || activeId || lineup.sets[0]?.id);
-  const enabling = playing ? null : enableAudio();
-  await runCommand(playing ? 'pause' : 'resume', undefined, enabling);
+  if (!activeSet() || ['error', 'finished', 'stopped'].includes(engine.phase)) return startSet(engine.failedSetId || activeId || lineup.sets[0]?.id, { resume: true });
+  if (!playing) enableAudio();
+  await runCommand(playing ? 'pause' : 'resume');
 }
-async function runCommand(name, value, enabling) {
+async function runCommand(name, value) {
   if (busy || !ownsPlayback) return;
   busy = true; $('error').hidden = true; renderPlayback(); renderLineup();
-  try { if (enabling) await enabling; applyEngine(await command(name, value)); }
+  try { applyEngine(await command(name, value)); }
   catch (error) { reportFailure(error); }
   finally { busy = false; renderPlayback(); renderLineup(); }
 }
 async function changeSet(direction) {
   if (busy || !ownsPlayback) return;
-  const enabling = enableAudio();
-  await runCommand(direction > 0 ? 'set-next' : 'set-previous', undefined, enabling);
+  enableAudio();
+  await runCommand(direction > 0 ? 'set-next' : 'set-previous');
 }
 $('play-pause').onclick = togglePlayback;
 $('prev-set').onclick = () => changeSet(-1);
@@ -223,13 +282,27 @@ function updateProgress(position, duration) {
 $('seek').oninput = () => { scrubbing = true; };
 $('seek').onblur = () => { scrubbing = false; };
 $('seek').onchange = () => { scrubbing = false; return runCommand('seek', Number($('seek').value) / 1000 * currentDuration); };
-$('volume').value = localStorage.getItem('booth-volume') || '14';
+// Starts at full volume; after that, the host's own setting is remembered. (A new key leaves the old low default behind.)
+$('volume').value = localStorage.getItem('booth-volume-level') || '100';
 $('volume-value').textContent = `${$('volume').value}%`;
 $('volume').oninput = () => {
   $('volume-value').textContent = `${$('volume').value}%`;
-  localStorage.setItem('booth-volume', $('volume').value);
-  if (ownsPlayback) boothAudio?.setVolume(Number($('volume').value));
+  localStorage.setItem('booth-volume-level', $('volume').value);
+  if (!ownsPlayback) return;
+  fileDeck.setVolume(Number($('volume').value));
+  // The Spotify app has its own volume; keep it in step, without flooding it.
+  clearTimeout(volumeTimer);
+  volumeTimer = setTimeout(() => command('volume', Number($('volume').value)).catch(() => {}), 150);
 };
+$('break-seconds').onchange = async () => {
+  const seconds = Math.round(Number($('break-seconds').value));
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 3600) { $('break-seconds').value = engine.breakSeconds ?? 0; return showError('Use a break of 0 to 3600 seconds.'); }
+  if (!ownsPlayback) { $('break-seconds').value = engine.breakSeconds ?? 0; return showError('This tab is in view-only mode. Use Take control first.'); }
+  try { applyEngine(await command('break', seconds)); toast(seconds ? `A ${seconds}-second break between sets.` : 'No break between sets.'); }
+  catch (error) { showError(error.message); }
+};
+// Start times follow the clock; the break counts down.
+setInterval(() => { renderLineup(); if (engine.phase === 'break') renderPlayback(); }, 1000);
 $('soundcheck').onclick = async () => {
   try { await saveLineup([...lineup.sets, { id: crypto.randomUUID(), dj: 'Sound check', title: 'Four seconds. A gentle little beat.', source: 'soundcheck' }]); toast('Sound check added.'); }
   catch (error) { showError(error.message); }
@@ -328,29 +401,46 @@ $('sets').addEventListener('drop', async event => {
 });
 
 
-for (const id of ['setup-spotify', 'connection-button']) $(id).onclick = () => $('spotify-dialog').showModal();
+for (const id of ['setup-open', 'connection-button']) $(id).onclick = () => { renderConnection(); $('setup-dialog').showModal(); };
 $('connect-engine').onclick = async () => {
   try {
     const data = await api('/api/engine/connect', { method: 'POST', body: '{}' });
     location.assign(data.url);
   } catch (error) { showError(error.message); }
 };
-$('check-lineup').onclick = async () => {
-  busy = true; $('check-lineup').textContent = 'Checking the lineup…'; renderConnection();
-  try {
-    const result = await api('/api/engine/prepare', { method: 'POST', body: '{}' });
-    const dj = item => lineup.sets.find(set => set.id === item.setId)?.dj;
-    const failed = result.sets.filter(set => set.error);
-    const missing = result.sets.filter(set => set.unavailable?.length);
-    if (failed.length) showError(failed.map(item => `${dj(item)}: ${item.error}`).join(' '));
-    if (missing.length) {
-      $('skip-text').textContent = `Some tracks are unavailable and will be skipped: ${missing.map(item => `${dj(item)} (${item.unavailable.map(u => `“${u.name}”`).join(', ')})`).join('; ')}. Ask the DJ for a replacement if it matters.`;
-      $('skip-notice').hidden = false;
-    }
-    if (!failed.length && !missing.length) toast('Playlist contents checked. Play each source for a full sound check.');
-  } catch (error) { showError(error.message); }
-  finally { busy = false; $('check-lineup').textContent = 'Check lineup'; renderConnection(); }
+async function startJob(path) {
+  try { offline = await api(path, { method: 'POST', body: '{}' }); renderConnection(); renderLineup(); }
+  catch (error) { showError(error.message); }
+}
+$('prepare-offline').onclick = () => startJob('/api/offline/prepare');
+$('connect-spotify').onclick = async () => {
+  try { location.assign((await api('/api/spotify/connect', { method: 'POST', body: JSON.stringify({ clientId: $('spotify-client-id').value.trim() }) })).url); }
+  catch (error) { showError(error.message); }
 };
+$('disconnect-spotify').onclick = () => api('/api/spotify/disconnect', { method: 'POST', body: '{}' })
+  .then(() => toast('Spotify disconnected. Sets start through the Spotify app.')).catch(error => showError(error.message));
+// Back from Spotify's login page.
+if (location.hash === '#spotify-connected') toast('Spotify connected. Online, Spotify sets now start without the Spotify window.');
+else if (location.hash.startsWith('#spotify-error=')) showError(decodeURIComponent(location.hash.slice('#spotify-error='.length)));
+if (location.hash.startsWith('#spotify-')) history.replaceState(null, '', location.pathname + location.search);
+$('check-offline').onclick = () => startJob('/api/offline/check');
+$('cancel-job').onclick = () => api('/api/offline/cancel', { method: 'POST', body: '{}' }).catch(error => showError(error.message));
+$('spotify-list').onclick = event => {
+  const button = event.target.closest('[data-open-spotify]');
+  if (button) api('/api/offline/open-spotify', { method: 'POST', body: JSON.stringify({ setId: button.dataset.openSpotify }) })
+    .then(() => toast('Opened in Spotify. Switch on Download for this playlist.')).catch(error => showError(error.message));
+};
+function jobFinished(result) {
+  if (result.cancelled) return toast(result.kind === 'check' ? 'Offline check cancelled.' : 'Preparing cancelled.');
+  if (result.error) return showError(result.error);
+  const missing = lineup.sets.filter(set => offline.sets[set.id]?.unavailable?.length);
+  if (missing.length) {
+    $('skip-text').textContent = `Some tracks are unavailable and will be skipped: ${missing.map(set => `${set.dj} (${offline.sets[set.id].unavailable.map(u => `“${u.name}”`).join(', ')})`).join('; ')}. Ask the DJ for a replacement if it matters.`;
+    $('skip-notice').hidden = false;
+  }
+  if (result.problems?.length) showError(`${result.kind === 'check' ? 'Offline check' : 'Preparing'}: ${result.problems.join(' · ')}`);
+  else toast(result.kind === 'check' ? 'Offline check passed. Every set played without internet.' : 'Prepared. Now download the Spotify playlists, then check offline.');
+}
 document.addEventListener('keydown', event => {
   // Space never cancels a load by accident; that takes a deliberate click.
   if (event.code !== 'Space' || engine.loadingSetId || event.target.matches('input,textarea,button,summary,a') || document.querySelector('dialog[open]')) return;
@@ -359,13 +449,21 @@ document.addEventListener('keydown', event => {
 async function init() {
   try {
     const bootstrap = await api('/api/bootstrap'); token = bootstrap.token; lineup = bootstrap.lineup; engine = bootstrap.engine || {};
+    offline = bootstrap.offline || offline; latestDeck = bootstrap.deck;
     skipsSeenUntil = engine.skipped?.at(-1)?.at || 0; // Earlier skips stay counted on each row, without a fresh notice.
-    await claim(); heartbeat = setInterval(() => claim(), 4000);
+    await claimLease(false); heartbeat = setInterval(() => claim(), 4000);
+    // After a reload, pick up whatever the page should be playing. If the browser
+    // wants a click before sound, Booth reports it and Play continues.
+    if (ownsPlayback) fileDeck.apply(latestDeck);
     const events = new EventSource(endpoint('/api/events'));
     events.addEventListener('lineup', event => { lineup = JSON.parse(event.data); renderLineup(); renderPlayback(); });
     events.addEventListener('engine', event => applyEngine(JSON.parse(event.data)));
     events.addEventListener('owner', event => { if (JSON.parse(event.data).id !== controllerId && ownsPlayback) loseControl(); });
-    events.onerror = () => { boothAudio?.disconnect(); showError('Connection to the Booth service was interrupted. Keep it running, then click Play to reconnect.'); };
+    events.addEventListener('deck', event => { latestDeck = JSON.parse(event.data); if (ownsPlayback) fileDeck.apply(latestDeck); });
+    events.addEventListener('offline', event => { offline = JSON.parse(event.data); renderLineup(); renderConnection(); });
+    events.addEventListener('offline-done', event => jobFinished(JSON.parse(event.data)));
+    events.addEventListener('ping', () => claim()); // Not throttled like timers in a background tab.
+    events.onerror = () => { showError('Connection to the Booth service was interrupted. Keep it running, then reload this page.'); };
     applyEngine(engine);
   } catch (error) {
     showError(`Could not connect to the Booth: ${error.message}`);

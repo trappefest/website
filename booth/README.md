@@ -1,144 +1,188 @@
 # The Booth — Trappefest
 
-The custom DJ lineup page, now using Music Assistant for Spotify, public YouTube
-and local-file playback. The design, logo, saved sets and lineup editor are kept.
-The Music Assistant interface is for administration; festival playback happens on
-**http://127.0.0.1:4317/booth/**. Its browser player does not need to stay open.
+The DJ lineup page and player for the festival. DJs hand in a Spotify playlist, a
+YouTube playlist or video, or an audio file, and don't need to do anything else.
 
-## Files and website route
+**Online, nothing needs preparing**: add a DJ and press Play. **For a night with no
+internet**, the host prepares everything once beforehand (see Offline setup).
 
-Everything for this app is in `website/booth/`. `index.html`, `style.css`, the
-browser modules and logos sit directly in that folder, so the website's normal
-page URL is `/booth/`. The website homepage links to it. The local companion also
-serves the existing homepage at `/` and the working player at `/booth/`.
+- **Spotify sets** play in the official Spotify desktop app. Booth controls the app:
+  it starts each set, follows the tracks and stops exactly at the end of the set.
+  Online, Booth reads the playlist's track list (through Music Assistant) the first
+  time the set plays, and remembers it. Offline, Spotify plays what was downloaded
+  in the app.
+- **YouTube sets** play on the Booth page. Online, they stream; downloaded tracks
+  (from Prepare offline) play from this laptop, with or without internet.
+- **Audio files** play on the Booth page.
 
-`server.mjs`, the media adapter, tests and package files support the local player.
-`music-assistant-trial/` contains its VM setup, notes and ignored resolver runtime.
-Saved mixes and the lineup remain in ignored `.data/`; account/session state and
-private backups are not public website files.
-
-The static website can serve the Booth page and assets, but cannot run Node,
-Music Assistant or the audio relay. On a static host, the page explains this and
-links to the local player. Playback currently requires the service on the festival
-laptop; no remote/cloud playback deployment is implied by this folder move.
+Festival playback happens on **http://127.0.0.1:4317/booth/**. Keep that page open.
 
 ## Start on this Mac
 
-The existing Music Assistant trial must be running:
+Double-click **Start The Booth** (`Start The Booth.command`) in this folder. It
+starts the local service, keeps the Mac awake, opens Spotify and opens the Booth
+page. No internet is needed. Keep its Terminal window open all night: closing it
+stops The Booth. If Booth is already running, it just opens the page. Drag it to
+the Dock or the Desktop to keep it handy.
+
+Opening `index.html` directly doesn't work: the page needs the local service.
+
+From a terminal, the same thing is:
 
 ```sh
 cd booth
-bash music-assistant-trial/start.sh
-npm start
+caffeinate -dims npm start
 ```
 
-Node 20.19+ is recommended by the Sendspin dependency. The current server has also
-been exercised on this Mac's Node 20.12. Build the bundled browser SDK after a
-fresh dependency install or upgrade:
+Node 20.19+ is recommended. There are no npm dependencies. Stop Booth with Ctrl-C.
+`PORT` and `BOOTH_DATA_DIR` are supported for development.
 
-```sh
-npm ci
-npm run build
-npm test
-```
+The first time Booth controls Spotify, macOS asks whether the app running Booth
+(Terminal, for example) may control Spotify. Allow it. If it was refused, turn it
+back on in System Settings → Privacy & Security → Automation.
 
-The service starts its own scoped media helper on loopback port 4323. Stop the old
-trial `youtube-input.py` before starting Booth: both use that port. Music
-Assistant's VM reaches the helper at `host.lima.internal:4323`. The helper uses the
-isolated yt-dlp runtime in `./music-assistant-trial/.runtime/youtube-probe/` and
-Deno at `/opt/homebrew/bin/deno`. It relays audio with byte-range support, keeping signed URLs and resolver headers
-on the Mac; it saves no YouTube audio and uses no cookies or
-paid YouTube account. This Mac-specific runtime is required for YouTube playback;
-it is not a portable installation package yet.
+## Before an offline festival: Offline setup
 
-Stop Booth with Ctrl-C; that also stops its media helper. Stop the trial VM with
-`bash music-assistant-trial/stop.sh`. No login startup has been configured.
-`PORT` and `BOOTH_DATA_DIR` remain supported for development; the helper uses the
-same data directory. `BOOTH_NO_MEDIA=1` disables helper startup in isolated tests.
+Only needed when there will be no internet. Open **Offline setup** (top right). It
+has three steps:
 
-## Connect once
+1. **Prepare offline** (online). Booth saves each Spotify playlist's exact track list
+   and downloads every YouTube set into `.data/offline/youtube/`, checking each
+   file's length. Spotify track lists are read through the local Music Assistant
+   (`bash music-assistant-trial/start.sh`, then **Connect Music Assistant** once).
+   That is all Music Assistant is used for, and it is not needed on the night.
+   Run Prepare offline again whenever a DJ changes their playlist. Already
+   downloaded videos are kept.
+2. **Download in Spotify** (online). For each Spotify DJ, **Open in Spotify** opens the
+   playlist in the Spotify app; switch on **Download** and let it finish. This
+   needs Premium, signed in on this laptop, and online at least once in the 30
+   days before the festival.
+3. **Check offline** (Wi-Fi off). Booth refuses to run this check while online. It
+   plays every Spotify track for a moment at volume 0 (then puts the volume back)
+   and confirms every file is present. Tracks Spotify can't play offline are
+   listed now and left out on the night.
 
-Choose **Playback setup → Connect Music Assistant**. Sign in on Music Assistant's
-own local page using the account already created. It returns to Booth. No new
-Spotify consent, pairing, or Soloist key is required.
+Each lineup row shows whether its set is ready for a night offline: `PLAYS ONLINE`
+(not prepared), `PLAYS ONLINE · 12 OF 23 DOWNLOADED`, `PLAYS ONLINE · NOT CHECKED
+OFFLINE`, `2 NOT DOWNLOADED IN SPOTIFY`, or `READY OFFLINE`.
 
-Booth saves the resulting Music Assistant session token in ignored
-`.data/music-assistant.json` with permissions 0600. It never returns this token to
-browser JavaScript, logs it, or saves a password. The session expires under Music
-Assistant's normal policy (30-day sliding window, 90-day absolute cap); reconnect
-before the festival if needed. The browser audio WebSocket is authenticated by
-the local service and restricted to the controlling Booth tab and same origin.
-Do not share or commit `.data/`, the trial's data archives, or runtime sessions.
+To rehearse the festival while online, start Booth with `BOOTH_OFFLINE=1 npm start`:
+it then behaves as if there were no internet (YouTube doesn't stream). Spotify itself
+still streams unless Wi-Fi is off, so the real test is Check offline with Wi-Fi off.
+
+A changed playlist link makes the saved set stale, and Booth won't guess. Prepare it
+again.
 
 ## Use the decks
 
-Add a DJ and a Spotify playlist, public YouTube video/playlist, or audio file. Drag
-rows or use up/down buttons to reorder. Use the large transport for tracks and
-**Previous DJ / Next DJ** for sets. The first Play click enables browser audio;
-automatic handovers reuse that audio context. Volume is local to this Booth output,
-so each source uses the same output gain. Keep this page open and foregrounded.
+Add a DJ and a Spotify playlist, a public YouTube video or playlist, or an audio file.
+Drag rows or use the up/down buttons to reorder. Use the large transport for
+tracks and **Previous DJ / Next DJ** for sets. The first Play click allows this
+page to play sound. The volume slider sets both the page and the Spotify app.
 
-**Check lineup** in Playback setup reads playlists and reports track counts or
-unavailable metadata. It does not decode every track. Public YouTube extraction
-can still break or reject an upload. Private, live and unknown-duration videos
-are rejected instead of silently removed. Playlists are limited to 1,000 videos.
-Spotify playlists must be accessible to the paired Premium host account.
+Booth owns the DJ order. When a set ends, the next DJ in the **current** running
+order starts. Reordering future DJs never interrupts the set that's playing. With
+Auto advance off, playback stops at the end of the set. The final DJ stops the
+night; it does not wrap. A Spotify set stops after its last track (or its marked
+final track), so Spotify's own Autoplay never takes over. Within a Spotify set,
+Spotify moves from track to track by itself, so its crossfade and transition
+settings apply. There is a short gap between DJ sets.
 
-Booth owns DJ order. Music Assistant receives the exact tracks of one DJ set at a
-time, in order, with recommendations, repeat and shuffle disabled. The local
-service waits for Music Assistant's explicit queue-ended signal, then starts the
-next DJ from the **current** running order. Reordering future DJs does not rebuild
-or interrupt the active audio queue. With Auto advance off, the queue stops at
-that DJ's end. The final DJ stops the night; it does not wrap.
+**Break between sets** (next to Auto advance) adds silence, in seconds, between
+sets when Auto advance moves to the next DJ. The deck counts it down; Play starts
+the next DJ straight away, and switching Auto advance off cancels it. It is saved
+on this laptop (`.data/settings.json`). Choosing a DJ yourself never waits.
 
-Seeking to a track's exact endpoint explicitly advances within the finite queue;
-on its last track it completes the DJ set. Near-end seeks remain normal seeks,
-with handover waiting for the confirmed queue end. Previous restarts a track after
-five seconds, or goes to the previous track when pressed near its beginning.
-Track controls stay within the active DJ set; DJ controls cross set boundaries.
+**Estimated start time** on each upcoming set is the current time, plus what is
+left of the set playing now, plus the length of every set before it, plus a break
+between each pair. It follows the clock, so a pause pushes every start back. Booth
+learns each set's length in the background: file lengths on this laptop, Spotify
+and YouTube track lists while online. A set whose length isn't known yet shows
+`unknown` for itself and every set after it.
 
-**Broken tracks are retried, then skipped.** When one track fails (unavailable,
-audio stops for 10 seconds, or it does not start within a minute), Booth retries
-it once from about where it stopped. If it fails again it is skipped, and the page
-says which track, in whose set, and why; each lineup row counts its skips. Tracks
-already known to be unavailable (private or deleted YouTube videos, unplayable
-Spotify tracks) are left out when the set loads and reported the same way;
-**Check lineup** lists them in advance.
+Shuffle and repeat are switched off in Spotify whenever a set starts, and again
+if someone switches them on in the app.
 
-**Broken sets stop for a person.** Playback stops with a "Needs a look" error,
-and never moves on to another DJ by itself, when three tracks fail in a row,
+Spotify stays in the background while a set plays: skipping, going back, seeking,
+pausing and volume never bring it forward. Starting a Spotify set is the
+exception. Spotify itself comes to the front when a playlist starts, so the Spotify
+window shows for about a second before Booth switches back to the app you were
+using.
+
+**Online, that can be avoided**: connect Spotify once (Offline setup → *Online: no
+Spotify window*). Booth then starts each Spotify set through Spotify's servers, as
+a phone does with "Connect to a device", and the app plays without coming forward.
+This needs a free app at developer.spotify.com with the Redirect URI shown in the
+panel (`http://127.0.0.1:4317/booth/api/spotify/callback`), and the Spotify account
+that plays the sets. Booth stores only the app's Client ID and a renewable login in
+`.data/spotify.json` (0600); no password or client secret. Offline, or if a remote
+start fails, Booth starts the set through the app as before, and the panel says so.
+
+## When something goes wrong
+
+**Broken tracks are retried, then skipped.** When one track fails (its file
+can't be read, Spotify can't play it offline, the audio stops for 10 seconds,
+or it doesn't start within 20 seconds), Booth retries it once from about where it
+stopped. If it fails again it is skipped, and the page says which track, in
+whose set, and why. Each lineup row counts its skips. Tracks already known to be
+missing are left out when the set starts and reported the same way.
+
+**Broken sets stop for a person.** Playback stops with a "Needs a look" error, and
+never moves on to another DJ by itself, when three tracks fail in a row,
 nothing in a set could be played, or there has been no audio for three minutes.
-External queue edits, an expired controller lease and a lost audio connection
-also stop playback. Retry the set or select another DJ. Play after an error
-currently restarts the DJ set. A browser/service refresh requires another Play
-click. The lineup persists; the in-progress run is not restored after restarting
-Booth.
+It also stops when Spotify starts playing something that isn't in the set
+(someone used the Spotify app), or when a file set needs the Booth page and the
+page has closed or stopped playing audio. A Spotify set keeps playing without the
+page. Keep the Booth tab open and in front anyway: browsers may put background
+tabs to sleep (in Chrome, turn off Memory Saver for the night).
 
-Loading a DJ set can take a while (playlist reads, YouTube resolution). While it
-loads, the deck shows which DJ is getting ready and the main button becomes
-**Cancel loading**. Cancelling before the old queue is replaced leaves the current
-set playing; cancelling later leaves the deck stopped on that DJ, and Play restarts
-it. Choosing another DJ in the lineup also interrupts a load. Other controls wait
-for the load and say so. Background status checks never reject a button press.
+After the page closed or stopped, the main **Play** button picks the set up at
+the same track, a few seconds before where it stopped. Choosing a DJ in the
+lineup starts that set from the top.
 
-The earlier direct Soloist/Spotify Connect and YouTube iframe players have been
-removed. If `.data/soloist/` still exists from that experiment, it is unused
-session/cache data and can be deleted.
+Loading a set is usually quick. While it loads, the main button becomes **Cancel
+loading**. Cancelling before the old set stops leaves it playing. Cancelling later
+leaves the deck stopped on that DJ, and Play restarts it.
 
-## Reliability and remaining work
+## Files
 
-This is an integrated local prototype, not a guarantee of unattended playback.
-There can be an audible gap between DJ sets while Music Assistant confirms the
-finished queue and starts the next one. The browser identifies itself as `Web Browser`, allowing Music Assistant to
-register it as a native browser player. Registration has a 25-second timeout. Spotify start/seek and YouTube resolution can also take
-several seconds. Booth warms the requested YouTube input before starting and prepares upcoming
-inputs in the background, to avoid Music Assistant timing out while a new link
-resolves. Audio formats are checked before use; another available audio format
-is tried when the highest-bitrate stream cannot be fetched. Internet/provider failures still require recovery by the host.
+Everything for this app is in `website/booth/`. The page (`index.html`,
+`style.css`, `app.mjs`, `file-deck.mjs`, `core.mjs`, logos) is served at `/booth/`.
 
-Tests cover finite queues, reordering, exact-end seeks, auto-off, final-stop,
-unavailable sources, lost controllers, external queue edits and overlapping
-commands, plus the existing lineup/upload/security regressions. Live validation
-is recorded in `INTEGRATION-RESULTS.md`. Long-duration playback, every track in the
-submitted playlists, VM restart recovery and interrupted-network testing still
-need festival acceptance testing. SoundCloud remains deferred.
+| File | Role |
+| --- | --- |
+| `server.mjs` | Local service: lineup, controller lease, API, file serving |
+| `engine.mjs` | Running order, track and set recovery rules |
+| `decks.mjs` | Spotify deck (follows the Spotify app) and page deck (instructs the page) |
+| `spotify-app.mjs` | AppleScript bridge to the Spotify desktop app |
+| `offline.mjs` | Prepare offline, YouTube downloads, offline check, readiness |
+| `music-assistant.mjs` | Reads Spotify track lists through Music Assistant (preparation only) |
+| `file-deck.mjs` | Plays local files in the page and reports back |
+
+The lineup, uploads, saved track lists (`offline.json`), downloaded audio and the
+Music Assistant token (`music-assistant.json`, 0600) live in ignored `.data/`. Do
+not share or commit `.data/` or the Music Assistant trial's data archives.
+
+YouTube downloads use the yt-dlp runtime in
+`./music-assistant-trial/.runtime/youtube-probe/` (or `yt-dlp` on the PATH) with
+Deno at `/opt/homebrew/bin/deno`, and ffprobe to check file lengths when it is
+installed. No cookies or YouTube account are used.
+
+The static website can serve the Booth page, but can't run the local service; on
+a static host the page links to the local player.
+
+## Tests and remaining work
+
+```sh
+npm test
+```
+
+Tests cover the running order, the Spotify deck (natural advance, offline skips,
+stopping at the end of a set, someone else using the app), the page deck,
+recovery rules, Prepare offline and Check offline with stand-ins for yt-dlp and
+Spotify, and the server's security and file-serving rules.
+
+The Spotify app's behaviour can't be tested automatically. Before the festival,
+rehearse on this laptop with Wi-Fi off: a full Spotify set with a handover to a
+file set and back, a set with a marked final track, and an overnight run with the
+page in the background.

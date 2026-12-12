@@ -5,11 +5,14 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { spotifyUri, youtubeSource } from './core.mjs';
-import { MusicAssistantEngine } from './music-assistant.mjs';
-import WebSocket, { WebSocketServer } from 'ws';
+import { BoothEngine } from './engine.mjs';
+import { SpotifyDeck, BrowserDeck } from './decks.mjs';
+import { SpotifyApp } from './spotify-app.mjs';
+import { MusicAssistant } from './music-assistant.mjs';
+import { SpotifyWeb } from './spotify-web.mjs';
+import { OfflineLibrary } from './offline.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.resolve(process.env.BOOTH_DATA_DIR || path.join(root, '.data'));
@@ -26,10 +29,42 @@ catch (error) { if (error.code !== 'ENOENT') throw new Error('Cannot read saved 
 const clients = new Set();
 let lease = null;
 let saving = false;
-const engine = new MusicAssistantEngine({ dataDir, root, getLineup: () => lineup,
-  hasController: () => lease && lease.expires > Date.now() });
+// Spotify sets play in the Spotify app; files and downloaded YouTube audio play
+// in the controlling Booth page. Nothing needs the internet on the night.
+const spotifyApp = new SpotifyApp();
+// Online, Spotify sets start through Spotify's servers so the app stays in the background.
+const spotifyWeb = new SpotifyWeb({ dataDir });
+await spotifyWeb.init();
+spotifyApp.web = spotifyWeb;
+const spotifyRedirect = `http://127.0.0.1:${port}/booth/api/spotify/callback`;
+const offlineStatus = () => ({ ...library.status(), spotifyWeb: { ...spotifyWeb.state, redirectUri: spotifyRedirect } });
+spotifyWeb.onChange = () => broadcast('offline', offlineStatus());
+const browserDeck = new BrowserDeck();
+const musicAssistant = new MusicAssistant({ dataDir });
+await musicAssistant.init();
+const engine = new BoothEngine({ getLineup: () => lineup, hasController: () => lease && lease.expires > Date.now(),
+  decks: { spotify: new SpotifyDeck(spotifyApp), browser: browserDeck },
+  library: { tracksFor: set => library.tracksFor(set) } });
+const library = new OfflineLibrary({ dataDir, root, getLineup: () => lineup, musicAssistant, spotify: spotifyApp,
+  isPlaying: () => Boolean(engine.deck) && ['playing', 'loading', 'paused'].includes(engine.state.phase),
+  // BOOTH_OFFLINE=1 behaves as if there were no internet: useful for rehearsing the festival.
+  tools: process.env.BOOTH_OFFLINE ? { online: async () => false } : {} });
+await library.init();
+// Find out in the background whether Music Assistant is reachable (only needed while preparing).
+musicAssistant.rpc('auth/me').catch(() => {}).finally(() => { library.changed(); library.fillLengths(); });
+// Settings that belong to the night rather than to one page (the break between sets).
+const settingsFile = path.join(dataDir, 'settings.json');
+try { const saved = JSON.parse(await readFile(settingsFile, 'utf8')); if (Number.isInteger(saved.breakSeconds)) engine.state.breakSeconds = saved.breakSeconds; }
+catch (error) { if (error.code !== 'ENOENT') console.error('Ignoring unreadable .data/settings.json.'); }
+async function saveSettings() {
+  await writeFile(`${settingsFile}.tmp`, JSON.stringify({ breakSeconds: engine.state.breakSeconds }, null, 2));
+  await rename(`${settingsFile}.tmp`, settingsFile);
+}
 engine.on('state', state => broadcast('engine', state));
-await engine.init();
+browserDeck.on('deck', deck => broadcast('deck', deck));
+library.on('status', () => broadcast('offline', offlineStatus()));
+library.on('done', result => broadcast('offline-done', result));
+engine.init();
 // Generate the same gentle sound check for the server-owned queue.
 const sound = Buffer.alloc(44 + 22050 * 4 * 2);
 sound.write('RIFF'); sound.writeUInt32LE(sound.length - 8, 4); sound.write('WAVEfmt ', 8);
@@ -40,14 +75,6 @@ for (let i = 0; i < 22050 * 4; i++) { const t = i / 22050, beat = t % .5;
   const signal = Math.sin(2 * Math.PI * (beat < .09 ? 95 : 220) * t) * Math.exp(-beat * 15) * Math.min(1, t * 30) * Math.min(1, (4 - t) * 15) * .14;
   sound.writeInt16LE(Math.round(signal * 32767), 44 + i * 2); }
 await writeFile(path.join(dataDir, 'audio/booth-soundcheck.wav'), sound);
-let mediaProcess;
-if (!process.env.BOOTH_NO_MEDIA) {
-  const python = path.resolve(root, './music-assistant-trial/.runtime/youtube-probe/bin/python');
-  if (existsSync(python)) {
-    mediaProcess = spawn(python, [path.join(root, 'media-input.py')], { env: { ...process.env, BOOTH_DATA_DIR: dataDir }, stdio: 'ignore' });
-    mediaProcess.on('error', () => broadcast('notice', { message: 'Media adapter could not start. Check Playback setup.' }));
-  }
-}
 
 function broadcast(type, value) {
   for (const client of clients) client.write(`event: ${type}\ndata: ${JSON.stringify(value)}\n\n`);
@@ -93,7 +120,7 @@ function cleanSet(set) {
   if (set.source === 'soundcheck') return common;
   fail('Unknown source.');
 }
-const mime = { '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.html': 'text/html', '.css': 'text/css', '.mjs': 'text/javascript', '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.aac': 'audio/aac', '.flac': 'audio/flac', '.webm': 'audio/webm' };
+const mime = { '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.html': 'text/html', '.css': 'text/css', '.mjs': 'text/javascript', '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.aac': 'audio/aac', '.flac': 'audio/flac', '.webm': 'audio/webm', '.opus': 'audio/ogg' };
 async function serveFile(req, res, file) {
   const info = await stat(file);
   if (!info.isFile()) fail('Not found.', 404);
@@ -120,8 +147,11 @@ const server = http.createServer(async (req, res) => {
   try {
     if (!hosts.has(req.headers.host)) fail('Invalid host.', 403);
     if (req.headers.origin && !origins.has(req.headers.origin)) fail('Invalid origin.', 403);
-    if (req.headers['sec-fetch-site'] === 'cross-site') fail('Cross-site access denied.', 403);
     const url = new URL(req.url, `http://127.0.0.1:${port}`);
+    // The one cross-site request allowed: Spotify sending the browser back after login
+    // (a plain page visit, checked against the one-time state Booth issued).
+    const spotifyReturn = req.method === 'GET' && url.pathname === '/booth/api/spotify/callback';
+    if (req.headers['sec-fetch-site'] === 'cross-site' && !spotifyReturn) fail('Cross-site access denied.', 403);
     if (['GET', 'HEAD'].includes(req.method) && ['/', '/index.html'].includes(url.pathname)) {
       return await serveFile(req, res, path.join(websiteDir, 'index.html'));
     }
@@ -134,31 +164,74 @@ const server = http.createServer(async (req, res) => {
     // Canonical site route. Root API aliases remain for earlier local clients.
     if (url.pathname.startsWith('/booth/')) url.pathname = url.pathname.slice('/booth'.length);
     if (url.pathname.startsWith('/api/') && !['GET', 'HEAD'].includes(req.method) && !authorized(req)) fail('Reload the page to reconnect.', 403);
-    if (req.method === 'GET' && url.pathname === '/api/bootstrap') return json(res, 200, { token, lineup, engine: engine.snapshot() });
+    if (req.method === 'GET' && url.pathname === '/api/bootstrap') {
+      return json(res, 200, { token, lineup, engine: engine.snapshot(), offline: offlineStatus(), deck: browserDeck.desired });
+    }
     if (req.method === 'POST' && url.pathname === '/api/engine/connect') {
-      return json(res, 200, { url: engine.beginConnection(`http://${req.headers.host}`) });
+      return json(res, 200, { url: musicAssistant.beginConnection(`http://${req.headers.host}`) });
     }
     if (req.method === 'GET' && url.pathname === '/api/engine/callback') {
-      await engine.finishConnection(url.searchParams.get('state'), url.searchParams.get('code'));
+      await musicAssistant.finishConnection(url.searchParams.get('state'), url.searchParams.get('code'));
+      library.changed(); library.fillLengths();
       res.writeHead(303, { Location: '/booth/', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' }); return res.end();
     }
-    if (req.method === 'POST' && url.pathname === '/api/engine/prepare') {
-      owner(req); return json(res, 200, { sets: await engine.prepare() });
+    if (req.method === 'POST' && url.pathname === '/api/spotify/connect') {
+      const input = await body(req); return json(res, 200, { url: spotifyWeb.beginConnection(input.clientId, spotifyRedirect) });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/spotify/callback') {
+      let problem = '';
+      try { await spotifyWeb.finishConnection(url.searchParams.get('state'), url.searchParams.get('code'), url.searchParams.get('error')); }
+      catch (error) { problem = error.status ? error.message : 'The Spotify connection could not be completed.'; }
+      const back = problem ? `/booth/#spotify-error=${encodeURIComponent(problem)}` : '/booth/#spotify-connected';
+      // A redirect would carry the "from another site" mark onto the Booth page, which
+      // Booth refuses. This page moves on from Booth's own address instead.
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
+      return res.end(`<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${back}"><title>Back to The Booth</title><body style="font:16px system-ui;padding:40px;background:#f3efe5;color:#252b25"><p>${problem ? 'Spotify was not connected.' : 'Spotify connected.'} <a href="${back}">Back to The Booth</a></p>`);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/spotify/disconnect') {
+      await spotifyWeb.disconnect(); return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/offline/prepare') {
+      owner(req); library.startPrepare(); return json(res, 202, offlineStatus());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/offline/check') {
+      owner(req); await library.startCheck(); return json(res, 202, offlineStatus());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/offline/cancel') {
+      owner(req); library.cancel(); return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/offline/open-spotify') {
+      const input = await body(req); await library.openInSpotify(String(input.setId || '')); return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/engine/start') {
       owner(req); const input = await body(req);
-      await engine.start(input.setId, input.playerId, input.autoAdvance !== false);
+      if (library.job?.kind === 'check') fail('The offline check is using Spotify. Wait for it, or cancel it.', 409);
+      await engine.start(input.setId, input.autoAdvance !== false, { resume: input.resume === true, volume: Number(input.volume) });
       return json(res, 200, engine.snapshot());
     }
     if (req.method === 'POST' && url.pathname === '/api/engine/command') {
       owner(req); const input = await body(req);
-      await engine.command(input.command, input.value); return json(res, 200, engine.snapshot());
+      await engine.command(input.command, input.value);
+      if (input.command === 'break') await saveSettings();
+      return json(res, 200, engine.snapshot());
+    }
+    // The Booth page reports what its audio element is doing.
+    if (req.method === 'POST' && url.pathname === '/api/engine/report') {
+      owner(req); const input = await body(req);
+      const number = value => Number.isFinite(value) && value >= 0 ? value : 0;
+      if (!Number.isInteger(input.seq) || !Number.isInteger(input.index) || input.index < 0) fail('Invalid report.');
+      browserDeck.receive({ seq: input.seq, index: input.index, position: number(input.position), duration: number(input.duration),
+        state: String(input.state || '').slice(0, 20), error: input.error ? String(input.error).slice(0, 200) : null });
+      return json(res, 200, { ok: true });
     }
     if (req.method === 'GET' && url.pathname === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
       res.write(`event: engine\ndata: ${JSON.stringify(engine.snapshot())}\n\n`);
       clients.add(res);
-      const keepalive = setInterval(() => res.write(': heartbeat\n\n'), 15000);
+      // Network events keep the controlling page's lease alive even when the
+      // browser throttles timers in a background tab during a Spotify set.
+      const keepalive = setInterval(() => res.write('event: ping\ndata: {}\n\n'), 4000);
       req.on('close', () => { clearInterval(keepalive); clients.delete(res); });
       return;
     }
@@ -192,7 +265,7 @@ const server = http.createServer(async (req, res) => {
         await rename(temp, path.join(dataDir, 'lineup.json'));
       } catch (error) { lineup = previous; throw error; }
       finally { saving = false; }
-      broadcast('lineup', lineup);
+      broadcast('lineup', lineup); library.changed(); library.fillLengths();
       return json(res, 200, lineup);
     }
     if (req.method === 'POST' && url.pathname === '/api/audio') {
@@ -211,10 +284,18 @@ const server = http.createServer(async (req, res) => {
       if (!size) { await unlink(destination); fail('The audio file is empty.'); }
       return json(res, 201, { file, filename });
     }
-    if (['GET', 'HEAD'].includes(req.method) && /^\/audio\/[a-f0-9-]{36}\.[a-z0-9]+$/.test(url.pathname)) {
+    if (['GET', 'HEAD'].includes(req.method) && (/^\/audio\/[a-f0-9-]{36}\.[a-z0-9]+$/.test(url.pathname) || url.pathname === '/audio/booth-soundcheck.wav')) {
       return await serveFile(req, res, path.join(dataDir, 'audio', path.basename(url.pathname)));
     }
-    const assets = new Set(['/', '/index.html', '/style.css', '/app.mjs', '/core.mjs', '/favicon.svg', '/booth-logo.svg', '/audio-player.mjs', '/sendspin.mjs']);
+    if (['GET', 'HEAD'].includes(req.method) && /^\/stream\/youtube\/[\w-]{11}$/.test(url.pathname)) {
+      return await library.stream(req, res, url.pathname.slice('/stream/youtube/'.length));
+    }
+    if (['GET', 'HEAD'].includes(req.method) && url.pathname.startsWith('/offline/youtube/')) {
+      const file = await library.youtubeFile(url.pathname.slice('/offline/youtube/'.length));
+      if (!file) fail('Not found.', 404);
+      return await serveFile(req, res, file);
+    }
+    const assets = new Set(['/', '/index.html', '/style.css', '/app.mjs', '/core.mjs', '/favicon.svg', '/booth-logo.svg', '/file-deck.mjs']);
     if (['GET', 'HEAD'].includes(req.method) && assets.has(url.pathname)) return await serveFile(req, res, path.join(publicDir, url.pathname === '/' ? 'index.html' : url.pathname.slice(1)));
     fail('Not found.', 404);
   } catch (error) {
@@ -222,43 +303,8 @@ const server = http.createServer(async (req, res) => {
     else res.end();
   }
 });
-const audioSockets = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
-let currentAudioSocket;
-server.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url, `http://127.0.0.1:${port}`);
-  if (url.pathname.startsWith('/booth/')) url.pathname = url.pathname.slice('/booth'.length);
-  if (!hosts.has(req.headers.host) || !origins.has(req.headers.origin) || url.pathname !== '/api/engine/audio'
-      || !engine.accessToken || !lease || lease.expires < Date.now() || url.searchParams.get('owner') !== lease.id) {
-    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); socket.destroy(); return;
-  }
-  audioSockets.handleUpgrade(req, socket, head, client => {
-    const previous = currentAudioSocket; currentAudioSocket = client;
-    previous?.close(4000, 'Another Booth page took control');
-    const upstream = new WebSocket(engine.baseUrl.replace('http', 'ws') + '/sendspin', { maxPayload: 2 * 1024 * 1024 });
-    let authenticated = false, buffered = [], bytes = 0;
-    upstream.on('open', () => upstream.send(JSON.stringify({ type: 'auth', token: engine.accessToken })));
-    client.on('message', (data, binary) => {
-      if (authenticated && upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary });
-      else { bytes += data.length; if (bytes > 2 * 1024 * 1024) return client.close(1009); buffered.push([data, binary]); }
-    });
-    upstream.on('message', (data, binary) => {
-      if (!authenticated) {
-        try { if (JSON.parse(data.toString()).type !== 'auth_ok') return client.close(4001); }
-        catch { return client.close(4001); }
-        authenticated = true; for (const [item, isBinary] of buffered) upstream.send(item, { binary: isBinary }); buffered = []; return;
-      }
-      if (client.readyState === WebSocket.OPEN) client.send(data, { binary });
-    });
-    upstream.on('error', () => client.close(1011, 'Music Assistant disconnected'));
-    upstream.on('close', () => client.close(1011, 'Music Assistant disconnected'));
-    client.on('error', () => upstream.close());
-    client.on('close', () => { upstream.close(); if (currentAudioSocket === client) {
-      currentAudioSocket = null; engine.outputLost().catch(() => {});
-    } });
-  });
-});
 server.listen(port, '127.0.0.1', () => console.log(`Trappefest Booth → http://127.0.0.1:${port}/booth/`));
 server.on('error', error => { console.error(error.message); process.exitCode = 1; });
-function shutdown() { engine.close(); mediaProcess?.kill(); for (const c of clients) c.end(); for (const c of audioSockets.clients) c.terminate(); server.close(() => process.exit()); }
+function shutdown() { engine.close(); library.cancel(); for (const c of clients) c.end(); server.close(() => process.exit()); }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
