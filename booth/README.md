@@ -17,6 +17,9 @@ internet**, the host prepares everything once beforehand (see Offline setup).
 
 Festival playback happens on **http://127.0.0.1:4317/booth/**. Keep that page open.
 
+Moving development to another computer? See [HANDOFF.md](HANDOFF.md) for cloning,
+startup, the current architecture, and the local data that Git does not transfer.
+
 ## Start on this Mac
 
 Double-click **Start The Booth** (`Start The Booth.command`) in this folder. It
