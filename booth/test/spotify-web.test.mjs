@@ -96,3 +96,16 @@ test('a set never starts on another computer: only this Mac’s exact, unique na
   await assert.rejects(second.web.play({ context, trackId: track }), /More than one computer/);
   assert.ok(!twins.calls.some(c => c.url.includes('/me/player/play')));
 });
+
+test('playlist metadata follows pages and respects a final track', async () => {
+  const web = new SpotifyWeb({dataDir: '.'});
+  web.api = async (_, route) => {
+    const offset = Number(route.split('offset=')[1]);
+    return { total: 2, offset, items: [{item: {type: 'track', id: offset ? track : 'a'.repeat(22), name: 'Title', duration_ms: 93000}}] };
+  };
+  const saved = await web.playlistTracks({url: context, finalTrack: 'spotify:track:' + track});
+  assert.deepEqual(saved.map(t => t.id), ['a'.repeat(22), track]);
+  assert.equal(saved[0].duration, 93);
+  web.api = async () => ({items: [], total: 3, offset: 0});
+  await assert.rejects(web.playlistTracks({url:context}), /incomplete/);
+});

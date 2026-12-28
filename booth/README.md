@@ -8,7 +8,7 @@ internet**, the host prepares everything once beforehand (see Offline setup).
 
 - **Spotify sets** play in the official Spotify desktop app. Booth controls the app:
   it starts each set, follows the tracks and stops exactly at the end of the set.
-  Online, Booth reads the playlist's track list (through Music Assistant) the first
+  Online, Booth reads the playlist’s track list through Spotify Web or Music Assistant the first
   time the set plays, and remembers it. Offline, Spotify plays what was downloaded
   in the app.
 - **YouTube sets** play on the Booth page. Online, they stream; downloaded tracks
@@ -51,9 +51,9 @@ has three steps:
 
 1. **Prepare offline** (online). Booth saves each Spotify playlist's exact track list
    and downloads every YouTube set into `.data/offline/youtube/`, checking each
-   file's length. Spotify track lists are read through the local Music Assistant
-   (`bash music-assistant-trial/start.sh`, then **Connect Music Assistant** once).
-   That is all Music Assistant is used for, and it is not needed on the night.
+   file's length. Connect Spotify Web for direct access to supported playlists.
+   Music Assistant is an optional metadata source. Start it with
+   `bash music-assistant-trial/start.sh` and use **Connect Music Assistant**.
    Run Prepare offline again whenever a DJ changes their playlist. Already
    downloaded videos are kept.
 2. **Download in Spotify** (online). For each Spotify DJ, **Open in Spotify** opens the
@@ -71,7 +71,7 @@ OFFLINE`, `2 NOT DOWNLOADED IN SPOTIFY`, or `READY OFFLINE`.
 
 To rehearse the festival while online, start Booth with `BOOTH_OFFLINE=1 npm start`:
 it then behaves as if there were no internet (YouTube doesn't stream). Spotify itself
-still streams unless Wi-Fi is off, so the real test is Check offline with Wi-Fi off.
+can still stream. Restart normally and turn Wi-Fi off before using Check offline.
 
 A changed playlist link makes the saved set stale, and Booth won't guess. Prepare it
 again.
@@ -96,15 +96,13 @@ sets when Auto advance moves to the next DJ. The deck counts it down; Play start
 the next DJ straight away, and switching Auto advance off cancels it. It is saved
 on this laptop (`.data/settings.json`). Choosing a DJ yourself never waits.
 
-**Estimated start time** on each upcoming set is the current time, plus what is
-left of the set playing now, plus the length of every set before it, plus a break
-between each pair. It follows the clock, so a pause pushes every start back. Booth
-learns each set's length in the background: file lengths on this laptop, Spotify
-and YouTube track lists while online. A set whose length isn't known yet shows
-`unknown` for itself and every set after it.
+**Estimated start** follows the clock, the remaining audio and the timed breaks
+between playable sets. Before playback it assumes you start now. During a live
+hold it assumes you continue now. Future live events and missing mixes use the
+duration of the planned time range in their title. An unknown duration makes
+later times earliest possible starts. None of these estimates trigger playback.
 
-Shuffle and repeat are switched off in Spotify whenever a set starts, and again
-if someone switches them on in the app.
+Booth keeps repeat off. Spotify shuffle is enabled only for sets marked for shuffle.
 
 Spotify stays in the background while a set plays: skipping, going back, seeking,
 pausing and volume never bring it forward. Starting a Spotify set is the
@@ -189,3 +187,30 @@ The Spotify app's behaviour can't be tested automatically. Before the festival,
 rehearse on this laptop with Wi-Fi off: a full Spotify set with a handover to a
 file set and back, a set with a marked final track, and an overnight run with the
 page in the background.
+
+## Multiple nights and live events
+
+Use **New lineup** to create a running order. The selector changes the active lineup
+on every tab. Finish playback and offline jobs before switching. Prepare and check
+each lineup separately. Booth never advances into another lineup. The break length
+is shared across nights. Older lineups are retained under **My lineup**.
+
+Use **Add pause** for an event without music and move it into place. At that row
+Booth stops immediately, even with a timed break configured. Press Play or Next DJ
+to move one slot forward, or choose the desired row directly. Consecutive pauses
+each wait for manual input. **To add** is a draft placeholder that also stops
+playback and counts as missing music. Edit it to attach media before the event.
+Times typed into set names are planning notes only.
+
+## Spotify setup and switching nights
+
+When Music Assistant is unavailable, Booth can read accessible Spotify playlists
+using the connected Spotify Web account. A saved track list still needs offline
+verification. Use Check offline with Wi-Fi off, or confirm a playlist you have
+personally tested under Download in Spotify. A changed track order invalidates
+that confirmation. An automatic check replaces manual confirmation.
+
+Select **Shuffle this playlist once** when editing a Spotify set to randomize
+the first track and use Spotify’s native shuffle for the rest. Booth follows
+the queue and stops if Spotify leaves the playlist. The next pause still waits for a manual start. Switching nights
+while a deck is active asks before stopping it.

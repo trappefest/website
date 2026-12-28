@@ -319,3 +319,54 @@ test('the engine reports how much of the active set is left', async () => {
   f.spotify.now = { index: 1, position: 50, state: 'playing' }; await f.engine.poll();
   assert.equal(f.engine.state.setRemaining, 450);
 });
+
+for (const source of ['pause', 'pending']) test(source + ' blocks automatic handover even with a timed break', async () => {
+  const { sets, engine, spotify, browser } = fixture();
+  sets.splice(1, 0, { id: 'event', source, dj: 'Ceremony' });
+  await engine.command('break', 60);
+  await engine.start('spotify-set', true);
+  spotify.end();
+  await engine.poll();
+  assert.equal(engine.state.phase, 'hold');
+  assert.equal(engine.state.breakUntil, null);
+  await engine.poll();
+  assert.equal(engine.deck, null);
+  assert.equal(browser.calls.length, 0);
+  await engine.command('resume');
+  assert.equal(engine.state.setId, 'youtube-set');
+  assert.equal(engine.deck, browser);
+});
+
+test('stop releases a paused deck for switching nights', async () => {
+  const {engine, spotify} = fixture();
+  await engine.start('spotify-set',true);
+  await engine.command('pause');
+  await engine.command('stop');
+  assert.equal(engine.state.phase,'idle');
+  assert.equal(engine.deck,null);
+  assert.equal(spotify.now,null);
+});
+
+test('stop failure prevents a handover and keeps the deck available for a retry', async () => {
+  const {engine, spotify, browser} = fixture();
+  await engine.start('spotify-set');
+  spotify.stop = async () => { throw new Error('Spotify not responding'); };
+  await assert.rejects(engine.command('set-next'), /not responding/);
+  assert.equal(engine.state.phase, 'error');
+  assert.equal(engine.deck, spotify);
+  assert.equal(browser.calls.length, 0);
+});
+
+test('removing the break anchor never wraps to the first set', async () => {
+  const {engine, spotify, sets, reorder, browser} = fixture();
+  await engine.command('break', 5);
+  await engine.start('spotify-set');
+  await engine.poll();
+  spotify.end(); await engine.poll();
+  assert.equal(engine.state.phase, 'break');
+  reorder(sets.slice(1));
+  engine.state.breakUntil = 0;
+  await engine.poll();
+  assert.equal(engine.state.phase, 'error');
+  assert.equal(browser.calls.length, 0);
+});

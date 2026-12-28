@@ -13,9 +13,11 @@ const END_MARGIN = 0.25; // seconds before the end of a set's last track when Bo
 // marked final track never play.
 export class SpotifyDeck {
   constructor(app) { this.app = app; }
-  async begin({ tracks, context, volume, index = 0, position = 0 }) {
+  async begin({ tracks, context, shuffle = false, volume, index = 0, position = 0 }) {
+    this.shuffle = shuffle;
     this.tracks = tracks; this.context = context; this.aliases = new Map(); this.loaded = false;
-    await this.app.setup(volume);
+    if (shuffle) await this.app.setup(volume, true);
+    else await this.app.setup(volume);
     await this.startTrack(index, position);
   }
   // A playlist can hold the same track more than once: use the copy nearest to
@@ -30,6 +32,7 @@ export class SpotifyDeck {
   }
   resetTrack(index) {
     clearTimeout(this.endTimer); this.endTimer = null; this.ended = false;
+    this.pausedByHost = false;
     this.current = index; this.seen = false; this.lastPosition = null; this.lastMoveAt = Date.now();
   }
   // Starting a track or playlist brings the Spotify app to the front; nothing
@@ -40,16 +43,29 @@ export class SpotifyDeck {
     this.resetTrack(index);
     this.requested = { index, at: Date.now() };
     if (loaded && index === from && heard) { await this.app.seek(position); await this.app.resume(); return; }
-    if (loaded && index === from + 1 && !position) { await this.app.next(); return; }
+    if (loaded && index === from + 1 && !position) {
+      if (this.shuffle) this.requested.previousId = this.tracks[from].spotifyId;
+      await this.app.next(); return;
+    }
     if (loaded && index === from - 1 && !position) { await this.app.seek(0); await this.app.previous(); return; }
     const started = await this.app.play(this.tracks[index].spotifyId, this.context, position);
     this.loaded = true;
     if (position && !started?.positioned) await this.app.seek(position);
   }
-  async pause() { clearTimeout(this.endTimer); this.endTimer = null; await this.app.pause(); }
-  resume() { return this.app.resume(); }
+  async pause() {
+    clearTimeout(this.endTimer); this.endTimer = null;
+    await this.app.pause();
+    this.pausedByHost = true;
+  }
+  async resume() {
+    await this.app.resume();
+    this.pausedByHost = false;
+  }
   async seek(position) { clearTimeout(this.endTimer); this.endTimer = null; this.ended = false; await this.app.seek(position); }
-  async stop() { clearTimeout(this.endTimer); this.endTimer = null; this.tracks = null; this.loaded = false; await this.app.pause(); }
+  async stop() {
+    await this.pause();
+    this.tracks = null; this.loaded = false;
+  }
   setVolume(volume) { return this.app.setVolume(volume); }
   finish() {
     this.ended = true; clearTimeout(this.endTimer); this.endTimer = null;
@@ -61,25 +77,46 @@ export class SpotifyDeck {
     const ended = () => ({ index: this.current, state: 'ended', position: track().duration, duration: track().duration, reachedEnd: true });
     if (this.ended) return ended();
     const raw = await this.app.status();
+    if (this.ended) return ended();
+    if (this.shuffle && raw.running && raw.state === 'stopped' && this.seen && this.lastPosition >= track().duration - 3) {
+      if (this.current === last) return ended();
+      return { outside: 'Spotify stopped before the shuffled set finished. Check the remaining downloads.' };
+    }
     if (!raw.running || raw.state === 'stopped') return { index: this.current, state: 'idle', position: 0, duration: track().duration };
-    if (raw.shuffling || raw.repeating) await this.app.setup().catch(() => {}); // Keep Booth's order.
+    if (this.shuffle) {
+      if (!raw.shuffling || raw.repeating) await this.app.setup(undefined, true);
+    } else if (raw.shuffling || raw.repeating) await this.app.setup().catch(() => {});
     let index = this.indexOf(raw.id);
     const requested = this.requested;
     if (requested) {
       const age = Date.now() - requested.at;
+      if (this.shuffle && requested.previousId && raw.id !== requested.previousId && index !== undefined && index >= requested.index) {
+        [this.tracks[requested.index], this.tracks[index]] = [this.tracks[index], this.tracks[requested.index]];
+        index = requested.index;
+      }
       if (index !== requested.index) {
         // Spotify can report the previous track for a few seconds after Booth asks for another
         // (longer when the start goes through Spotify's servers).
         if (age < 6000) return { index: requested.index, state: 'loading', position: 0, duration: this.tracks[requested.index].duration, passed: [] };
         // Spotify may play another release of the requested song (a relinked track ID).
-        if (index === undefined && age < 12000) { this.aliases.set(raw.id, requested.index); index = requested.index; }
+        if (!this.shuffle && index === undefined && age < 12000) { this.aliases.set(raw.id, requested.index); index = requested.index; }
       }
       this.requested = null;
     }
     const nearEnd = this.lastPosition !== null && this.lastPosition >= track().duration - 3;
+    // Spotify chooses the next song. Move it into the next running-order slot
+    // so a shuffled transition never counts all intervening songs as skips.
+    if (this.shuffle && index !== this.current) {
+      if (this.current === last && this.seen) { await this.finish(); return ended(); }
+      if (index === undefined) return { outside: 'Spotify left this shuffled playlist. Playback stopped.' };
+      const slot = this.current + (this.seen ? 1 : 0);
+      if (index < slot) return { outside: 'Spotify repeated an earlier track. Check the shuffled playlist.' };
+      [this.tracks[slot], this.tracks[index]] = [this.tracks[index], this.tracks[slot]];
+      index = slot;
+    }
     // The same track twice in a row: Spotify moving on to the second copy looks
     // like the same track starting again from the beginning.
-    if (index === this.current && nearEnd && raw.position < 3 && this.tracks[this.current + 1]?.spotifyId === raw.id) index = this.current + 1;
+    if (!this.shuffle && index === this.current && nearEnd && raw.position < 3 && this.tracks[this.current + 1]?.spotifyId === raw.id) index = this.current + 1;
     if (index === undefined || index !== this.current) {
       // Moving on from the set's last track (past a marked final track, or Spotify
       // wrapping the playlist) means the set is over.
@@ -109,8 +146,8 @@ export class SpotifyDeck {
     if (this.current === last && this.seen) {
       const remaining = duration - raw.position;
       // Spotify stopped by itself at the end of the playlist.
-      if (state === 'paused' && remaining <= 3) { await this.finish(); return ended(); }
-      if (state === 'playing' && remaining <= 2.5 && !this.endTimer) {
+      if (!this.pausedByHost && state === 'paused' && remaining <= 3) { await this.finish(); return ended(); }
+      if (!this.pausedByHost && state === 'playing' && remaining <= 2.5 && !this.endTimer) {
         this.endTimer = setTimeout(() => this.finish(), Math.max(0, remaining - END_MARGIN) * 1000);
       }
     }
@@ -141,7 +178,9 @@ export class BrowserDeck extends EventEmitter {
   async seek(position) { this.push({ position }); }
   async stop() { this.tracks = null; this.push({ tracks: null, index: 0, playing: false }); }
   async setVolume() {} // The page applies its own volume.
-  receive(report) { this.report = { ...report, at: Date.now() }; }
+  receive(report) {
+    if (report.seq === this.desired.seq) this.report = { ...report, at: Date.now() };
+  }
   async status() {
     const { desired, report } = this;
     const duration = this.tracks?.[desired.index]?.duration || 0;

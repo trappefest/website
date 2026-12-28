@@ -30,7 +30,7 @@ export class OfflineLibrary extends EventEmitter {
     super();
     this.dataDir = dataDir; this.getLineup = getLineup; this.musicAssistant = musicAssistant; this.spotify = spotify; this.isPlaying = isPlaying;
     const runtime = path.resolve(root, './music-assistant-trial/.runtime/youtube-probe/bin/yt-dlp');
-    this.tools = { ytdlp: existsSync(runtime) ? runtime : 'yt-dlp', deno: '/opt/homebrew/bin/deno', ffprobe: 'ffprobe',
+    this.tools = { ytdlp: existsSync(runtime) ? runtime : 'yt-dlp', deno: existsSync(path.join(root, '.runtime/node_modules/.bin/deno')) ? path.join(root, '.runtime/node_modules/.bin/deno') : '/opt/homebrew/bin/deno', ffprobe: 'ffprobe',
       online: async () => {
         try { await fetch('https://open.spotify.com/', { method: 'HEAD', signal: AbortSignal.timeout(3000) }); return true; }
         catch { return false; }
@@ -61,7 +61,7 @@ export class OfflineLibrary extends EventEmitter {
           if (this.job) return;
           const key = `${set.id}|${sourceKey(set)}`;
           if (this.duration(set) !== null || this.lengthTried.has(key)) continue;
-          if (set.source === 'spotify' && !this.musicAssistant.state.connected) continue; // Tried again once it is reachable.
+          if (set.source === 'spotify' && !this.musicAssistant.state.connected && !this.spotify?.web?.state.connected) continue; // Tried again once it is reachable.
           if (['spotify', 'youtube'].includes(set.source) && !await this.isOnline()) continue;
           this.lengthTried.add(key);
           try {
@@ -110,7 +110,7 @@ export class OfflineLibrary extends EventEmitter {
     if (set.source === 'soundcheck') return { tracks: [{ name: 'Sound check', duration: 4, url: 'audio/booth-soundcheck.wav' }], unavailable: [] };
     if (set.source === 'file') {
       if (!existsSync(path.join(this.dataDir, 'audio', set.file))) throw issue('The audio file is missing. Attach it again.');
-      return { tracks: [{ name: set.filename || 'Audio file', duration: this.data.sets[set.id]?.duration || 0, url: `audio/${set.file}` }], unavailable: [] };
+      return { tracks: [{ name: set.filename || 'Audio file', duration: this.duration(set) || 0, url: `audio/${set.file}` }], unavailable: [] };
     }
     let entry = this.manifest(set);
     let tracks = [], unavailable = [];
@@ -153,6 +153,7 @@ export class OfflineLibrary extends EventEmitter {
     const unavailable = entry?.tracks?.filter(t => !t.available).map(t => ({ name: t.name, reason: t.reason })) || [];
     const base = { unavailable, duration: this.duration(set), error: this.data.sets[set.id]?.sourceKey === sourceKey(set) ? this.data.sets[set.id].error || null : null };
     if (job) return { ...base, ready: false, label: job.rowLabel || 'PREPARING…' };
+    if (set.source === 'pending') return { ...base, ready: false, label: 'NEEDS MUSIC' };
     if (set.source === 'soundcheck') return { ...base, ready: true, label: 'READY OFFLINE' };
     if (set.source === 'file') {
       if (!existsSync(path.join(this.dataDir, 'audio', set.file))) return { ...base, ready: false, label: 'FILE MISSING' };
@@ -167,7 +168,8 @@ export class OfflineLibrary extends EventEmitter {
       return have === playable.length ? { ...base, ready: true, label: `READY OFFLINE · ${plural(have, 'TRACK')}` }
         : { ...base, ready: false, label: have ? `PLAYS ONLINE · ${have} OF ${playable.length} DOWNLOADED` : 'PLAYS ONLINE' };
     }
-    if (!entry.check) return { ...base, ready: false, label: 'PLAYS ONLINE · NOT CHECKED OFFLINE' };
+    if (!entry.check && entry.confirmed) return { ...base, ready: true, saved: true, confirmed: true, label: 'READY OFFLINE · HOST CONFIRMED' };
+    if (!entry.check) return { ...base, ready: false, saved: true, label: 'TRACK LIST SAVED · CHECK OFFLINE' };
     const missing = entry.check.missing.length;
     return missing ? { ...base, ready: false, label: `${missing} NOT DOWNLOADED IN SPOTIFY` }
       : { ...base, ready: true, label: `READY OFFLINE · ${plural(playable.length, 'TRACK')}` };
@@ -196,12 +198,13 @@ export class OfflineLibrary extends EventEmitter {
   // ---- Prepare offline (online): save track lists, download YouTube audio ----
   startPrepare() { this.startJob('prepare', signal => this.prepareAll(signal)); }
   async prepareAll(signal) {
-    const sets = this.getLineup().sets.filter(set => ['spotify', 'youtube', 'file'].includes(set.source));
+    const sets = this.getLineup().sets.filter(set => ['spotify', 'youtube', 'file', 'pending'].includes(set.source));
     const problems = [];
     for (const [i, set] of sets.entries()) {
       if (signal.aborted) break;
       this.progress({ setId: set.id, label: `${set.dj} (${i + 1} of ${sets.length})`, rowLabel: 'PREPARING…' });
       try {
+        if (set.source === 'pending') { problems.push(set.dj + ': add music or mark as a pause.'); continue; }
         if (set.source === 'spotify') await this.prepareSpotify(set);
         else if (set.source === 'youtube') await this.prepareYoutube(set, signal);
         else await this.prepareFile(set);
@@ -215,12 +218,32 @@ export class OfflineLibrary extends EventEmitter {
     }
     return { problems };
   }
+  async confirmOffline(id, confirmed) {
+    if (this.job || typeof confirmed !== 'boolean') throw busy('Wait for offline setup to finish.');
+    const set = this.getLineup().sets.find(s => s.id === id && s.source === 'spotify');
+    const entry = set && this.manifest(set);
+    if (!entry || entry.check || !entry.tracks.some(t => t.available)) throw issue('Check this playlist automatically.');
+    const before = entry.confirmed;
+    entry.confirmed = confirmed;
+    try { await this.save(); } catch (error) { entry.confirmed = before; throw error; }
+    this.changed();
+  }
   async prepareSpotify(set) {
-    const tracks = await this.musicAssistant.playlistTracks(set);
+    let tracks;
+    if (this.spotify?.web?.state.connected && !this.musicAssistant.state.connected) {
+      tracks = await this.spotify.web.playlistTracks(set);
+    } else {
+      try { tracks = await this.musicAssistant.playlistTracks(set); }
+      catch (error) {
+        if (!this.spotify?.web?.state.connected) throw error;
+        tracks = await this.spotify.web.playlistTracks(set);
+      }
+    }
     const previous = this.manifest(set);
     // Keep an earlier offline check only if the track list has not changed since.
-    const same = previous && JSON.stringify(previous.tracks.map(t => t.id)) === JSON.stringify(tracks.map(t => t.id));
-    this.data.sets[set.id] = { sourceKey: sourceKey(set), preparedAt: Date.now(), tracks, ...(same && previous.check && { check: previous.check }) };
+    const same = previous && previous.tracks.length === tracks.length && tracks.every((t, i) =>
+      previous.tracks[i].id === t.id && previous.tracks[i].available === t.available);
+    this.data.sets[set.id] = { sourceKey: sourceKey(set), preparedAt: Date.now(), tracks, ...(same && previous.check && { check: previous.check }), ...(same && previous.confirmed && { confirmed: true }) };
   }
   async listYoutube(set, signal) {
     const source = youtubeSource(set.url);
@@ -313,6 +336,8 @@ export class OfflineLibrary extends EventEmitter {
     if (this.job) throw busy('Preparing is still running. Wait for it, or cancel it.');
     if (this.isPlaying()) throw busy('Stop playback first: the check briefly plays each Spotify track (silently).');
     if (await this.tools.online()) throw busy('Turn off Wi-Fi first. This check proves the sets play with no internet, so it only means something offline.');
+    // The host may have started playback while the network probe was running.
+    if (this.isPlaying()) throw busy('Stop playback before checking offline.');
     this.startJob('check', signal => this.checkAll(signal));
   }
   async checkAll(signal) {
@@ -320,19 +345,27 @@ export class OfflineLibrary extends EventEmitter {
     const sets = this.getLineup().sets;
     const spotifySets = sets.filter(set => set.source === 'spotify' && this.manifest(set));
     let volume;
-    if (spotifySets.length) { volume = await this.spotify.volume(); await this.spotify.setup(0); }
+    if (spotifySets.length) {
+      volume = await this.spotify.volume();
+      if (!Number.isFinite(volume)) throw issue('Cannot read the Spotify volume. Check the app and try again.');
+    }
     try {
+      if (spotifySets.length) await this.spotify.setup(0);
       for (const [i, set] of sets.entries()) {
         if (signal.aborted) break;
         this.progress({ setId: set.id, label: `${set.dj} (${i + 1} of ${sets.length})`, rowLabel: 'CHECKING…' });
+        if (set.source === 'pending') { problems.push(set.dj + ': add music or mark as a pause.'); continue; }
         if (set.source === 'spotify') {
           const entry = this.manifest(set);
           if (!entry) { problems.push(`${set.dj}: the track list is not saved; prepare it while online.`); continue; }
           const missing = await this.checkSpotify(set, entry, signal);
           if (signal.aborted) break;
-          entry.check = { at: Date.now(), missing };
+          const checked = { ...entry, check: { at: Date.now(), missing } };
+          delete checked.confirmed;
+          this.data.sets[set.id] = checked;
           if (missing.length) problems.push(`${set.dj}: ${missing.length} track${missing.length === 1 ? '' : 's'} not downloaded in Spotify`);
-          await this.save();
+          try { await this.save(); }
+          catch (error) { this.data.sets[set.id] = entry; throw error; }
         } else if (set.source === 'youtube' || set.source === 'file') {
           try { await this.tracksFor(set); } catch (error) { problems.push(`${set.dj}: ${error.message}`); continue; }
           const ready = this.readiness(set, { ignoreJob: true });
@@ -359,9 +392,9 @@ export class OfflineLibrary extends EventEmitter {
   }
   async spotifyPlays(id, context, ids) {
     const before = (await this.spotify.status().catch(() => null))?.id;
-    try { await this.spotify.play(id, context); } catch (error) { if (/not allowed/i.test(error.message)) throw error; return false; }
+    try { await this.spotify.play(id, context, 0, { localOnly: true }); } catch (error) { if (/not allowed/i.test(error.message)) throw error; return false; }
     const started = Date.now();
-    let first = null;
+    let first = null, observedId;
     while (Date.now() - started < 6000) {
       await wait(250);
       const status = await this.spotify.status().catch(() => null);
@@ -373,8 +406,11 @@ export class OfflineLibrary extends EventEmitter {
         // a fresh start, not whatever was already playing. Otherwise keep waiting (and fail).
         if (status.id === before || status.position >= 5) continue;
       }
-      first ??= status.position;
-      if (status.position > first + .3 || status.position > .8) return true;
+      if (observedId !== status.id || status.position < first) {
+        first = status.position;
+        observedId = status.id;
+      }
+      if (status.position > first + .3) return true;
     }
     return false;
   }

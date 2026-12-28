@@ -1,4 +1,4 @@
-import { spotifyUri, youtubeSource, moveSet, formatTime } from './core.mjs';
+import { spotifyUri, youtubeSource, moveSet, formatTime, startEstimates } from './core.mjs';
 import { FileDeck } from './file-deck.mjs';
 
 const pageBase = new URL('./', import.meta.url);
@@ -35,11 +35,17 @@ $('auto-advance').onchange = async () => {
   localStorage.setItem('booth-auto', String(autoAdvance()));
   if (ownsPlayback && activeId) try { await command('auto', autoAdvance()); } catch (error) { showError(error.message); }
 };
+function setupMessage(message) {
+  $('setup-result').textContent = message;
+  $('setup-result').hidden = !message;
+}
 function showError(message) {
+  if ($('setup-dialog').open) setupMessage(message);
   $('error-text').textContent = message;
   $('error').hidden = false;
 }
 function toast(message) {
+  if ($('setup-dialog').open) setupMessage(message);
   $('toast').textContent = message; $('toast').hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 3500);
 }
@@ -53,10 +59,47 @@ async function api(url, options = {}) {
   if (!response.ok) throw Object.assign(new Error(data.error || 'The local service is unavailable.'), { cancelled: Boolean(data.cancelled) });
   return data;
 }
-async function saveLineup(sets) {
+$('night').onchange = async () => {
+  const switchTo = $('night').value;
+  $('night').value = lineup.name;
+  await changeNight({ switchTo });
+};
+$('new-night').onclick = () => { $('night-form').reset(); $('night-dialog').showModal(); };
+$('night-form').onsubmit = async event => {
+  event.preventDefault();
+  $('night-dialog').close();
+  await changeNight({ create: $('night-name').value });
+};
+async function changeNight(action) {
+  const revision = lineup.revision;
+  const target = (action.create ?? action.switchTo).trim();
+  if (!target || (action.create !== undefined && [lineup, ...lineup.others].some(n => n.name === target)))
+    return showError('Choose a unique lineup name.');
+  if (offline.job) return showError('Wait for offline setup to finish or cancel it in Offline setup.');
+  const change = async stop => {
+    try {
+      if (revision !== lineup.revision) throw new Error('The lineup changed. Select it again.');
+      if (stop) {
+        if (!ownsPlayback) await claim(true);
+        if (!ownsPlayback) throw new Error('Take control before switching.');
+        if (engine.loadingSetId) applyEngine(await command('cancel'));
+        applyEngine(await command('stop'));
+      }
+      await saveLineup([], action, revision);
+      $('error').hidden = true;
+      $('skip-notice').hidden = true;
+    } catch (error) { showError(error.message); }
+  };
+  if (!engine.loadingSetId && !engine.deck && engine.phase !== 'break') return change(false);
+  $('switch-copy').textContent = (ownsPlayback ? 'Stop playback' : 'Take control from the other tab and stop playback') + ' before opening ' + target + '?';
+  $('switch-confirm').onclick = () => { $('switch-dialog').close(); change(true); };
+  $('switch-dialog').showModal();
+};
+$('add-pause').onclick = () => openSetForm(null, 'pause');
+async function saveLineup(sets, action = {}, revision = lineup.revision) {
   try {
-    lineup = await api('/api/lineup', { method: 'PUT', body: JSON.stringify({ revision: lineup.revision, sets }) });
-    renderLineup(); renderPlayback();
+    lineup = await api('/api/lineup', { method: 'PUT', body: JSON.stringify({ revision, sets, ...action }) });
+    renderLineup(); renderPlayback(); renderConnection();
   } catch (error) {
     const data = await api('/api/bootstrap'); lineup = data.lineup; renderLineup();
     throw error;
@@ -65,32 +108,43 @@ async function saveLineup(sets) {
 
 let lineupRenderKey;
 function renderLineup() {
-  const key = JSON.stringify([lineup.revision, activeId, playing, busy, [...completed], offline.sets, engine.loadingSetId, engine.skipped?.length]);
+  const key = JSON.stringify([lineup.revision, activeId, engine.phase, playing, busy, [...completed], offline.sets, engine.loadingSetId, engine.skipped?.length]);
   if (key === lineupRenderKey) return renderEstimates();
   lineupRenderKey = key;
+  $('night').replaceChildren(...[lineup.name, ...(lineup.others || []).map(n => n.name)].sort().map(name => new Option(name, name)));
+  $('night').value = lineup.name;
   $('set-count').textContent = String(lineup.sets.length).padStart(2, '0');
-  $('lineup-summary').textContent = lineup.sets.length ? `${lineup.sets.length} DJ ${lineup.sets.length === 1 ? 'set' : 'sets'} · Your night, in order.` : 'A little planning. A lot more dancing.';
+  $('lineup-summary').textContent = lineup.sets.length ? `${lineup.sets.length} ${lineup.sets.length === 1 ? 'slot' : 'slots'} · Estimates assume ${engine.phase === 'hold' ? 'you continue now' : activeId ? 'continuous playback' : 'you start now'}.` : 'A little planning. A lot more dancing.';
   $('empty-lineup').hidden = lineup.sets.length > 0;
   $('add-another').hidden = !lineup.sets.length;
   $('sets').innerHTML = lineup.sets.map((set, i) => {
     const active = set.id === activeId;
     const readiness = offline.sets[set.id];
-    const source = { spotify: 'Spotify', youtube: 'YouTube', file: 'Audio file', soundcheck: 'Sound check' }[set.source];
+    const source = { pause: 'Ⅱ Manual pause', pending: 'To add', spotify: 'Spotify', youtube: 'YouTube', file: 'Audio file', soundcheck: 'Sound check' }[set.source];
     const skips = engine.skipped?.filter(skip => skip.setId === set.id).length || 0;
     const missing = readiness?.unavailable?.length || 0;
-    const extras = `${missing ? ` · ${missing} UNAVAILABLE` : ''}${skips ? ` · ${skips} SKIPPED` : ''}`;
+    const extras = `${set.shuffle ? ' · SHUFFLE' : ''}${missing ? ` · ${missing} UNAVAILABLE` : ''}${skips ? ` · ${skips} SKIPPED` : ''}`;
     return `<article class="set-row${active ? ' active' : ''}" draggable="true" data-id="${set.id}">
       <span class="grip" aria-hidden="true">⠿</span><span class="set-number">${String(i + 1).padStart(2, '0')}</span>
-      <div class="set-copy"><div class="set-title-line"><span class="set-dj">${esc(set.dj)}</span>${active ? '<span class="playing-tag"><i></i> ON THE DECKS</span>' : ''}</div><p class="set-subtitle">${esc(set.title || set.filename || 'A little bit of everything.')}</p><span class="source-badge"><i class="source-dot ${set.source}"></i>${source}</span><span class="set-readiness${readiness?.ready ? ' ready' : ''}">${set.id === engine.loadingSetId ? 'GETTING READY…' : completed.has(set.id) ? 'PLAYED' : esc(readiness?.label || '')}${extras}</span><span class="set-eta" data-eta="${set.id}"></span></div>
-      <div class="set-actions"><div class="row-move"><button data-action="up" aria-label="Move ${esc(set.dj)} up" ${i === 0 ? 'disabled' : ''}>↑</button><button data-action="down" aria-label="Move ${esc(set.dj)} down" ${i === lineup.sets.length - 1 ? 'disabled' : ''}>↓</button></div><button class="row-edit" data-action="edit" aria-label="Edit ${esc(set.dj)}" title="${active ? 'Finish this set before editing' : 'Edit set'}" ${active ? 'disabled' : ''}>⋯</button><button class="row-play" data-action="play" aria-label="${active && playing ? 'Pause' : 'Play'} ${esc(set.dj)}" ${busy ? 'disabled' : ''}>${icon(active && playing ? 'pause' : 'play')}</button></div></article>`;
+      <div class="set-copy"><div class="set-title-line"><span class="set-dj">${esc(set.dj)}</span>${active ? (engine.phase === 'hold' ? '<span class="playing-tag">WAITING</span>' : '<span class="playing-tag"><i></i> ON THE DECKS</span>') : ''}</div><p class="set-subtitle">${esc(set.title || set.filename || (set.source === 'pause' ? 'Wait for manual start' : 'A little bit of everything.'))}</p><span class="source-badge"><i class="source-dot ${set.source}"></i>${source}</span><span class="set-readiness${readiness?.ready ? ' ready' : ''}">${set.id === engine.loadingSetId ? 'GETTING READY…' : completed.has(set.id) ? 'PLAYED' : esc(readiness?.label || '')}${extras}</span><span class="set-eta" data-eta="${set.id}"></span></div>
+      <div class="set-actions"><div class="row-move"><button data-action="up" aria-label="Move ${esc(set.dj)} up" ${i === 0 ? 'disabled' : ''}>↑</button><button data-action="down" aria-label="Move ${esc(set.dj)} down" ${i === lineup.sets.length - 1 ? 'disabled' : ''}>↓</button></div><button class="row-edit" data-action="edit" aria-label="Edit ${esc(set.dj)}" title="${active && engine.phase !== 'hold' ? 'Finish this set before editing' : 'Edit set'}" ${active && engine.phase !== 'hold' ? 'disabled' : ''}>⋯</button><button class="row-play" data-action="play" ${active && engine.phase === 'hold' && ['pause','pending'].includes(set.source) ? 'disabled' : ''} aria-label="${active && playing ? 'Pause' : 'Play'} ${esc(set.dj)}" ${busy ? 'disabled' : ''}>${icon(active && playing ? 'pause' : 'play')}</button></div></article>`;
   }).join('');
   renderEstimates();
 }
 // Start times change every minute; only their text is updated, so buttons are never replaced under the pointer.
 function renderEstimates() {
-  const eta = estimates();
+  const eta = startEstimates(lineup.sets, offline.sets, engine);
   for (const element of document.querySelectorAll('[data-eta]')) {
-    const text = eta.has(element.dataset.eta) ? `Estimated start time: ${eta.get(element.dataset.eta) || 'unknown'}` : '';
+    const row = eta.get(element.dataset.eta);
+    let text = '';
+    if (row) {
+      const label = row.earliest ? 'Earliest start' : 'Estimated start';
+      const length = row.seconds >= 3600
+        ? Math.floor(row.seconds / 3600) + 'h ' + Math.floor(row.seconds % 3600 / 60) + 'm ' + row.seconds % 60 + 's'
+        : Math.floor(row.seconds / 60) + 'm ' + row.seconds % 60 + 's';
+      const duration = row.seconds ? length.replace(/ 0s$/, '') + (row.planned ? ' planned' : ' play time') : 'duration unknown';
+      text = `${label} ${clock(row.at)} · ${duration}`;
+    }
     if (element.textContent !== text) element.textContent = text;
     element.hidden = !text;
   }
@@ -103,23 +157,6 @@ const clock = time => {
   const days = Math.round((new Date(at).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
   return at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) + (days === 1 ? ' tomorrow' : days > 1 ? ` in ${days} days` : '');
 };
-function estimates() {
-  const result = new Map(), sets = lineup.sets, now = Date.now(), gap = (engine.breakSeconds || 0) * 1000;
-  const current = sets.findIndex(s => s.id === activeId);
-  let at, from;
-  if (current < 0) { at = now; from = 0; } // Nothing on the decks yet: as if the first set started now.
-  else if (engine.phase === 'break') { at = engine.breakUntil; from = current + 1; }
-  else if (engine.phase === 'finished') { at = now + gap; from = current + 1; }
-  else { at = Number.isFinite(engine.setRemaining) ? now + engine.setRemaining * 1000 + gap : null; from = current + 1; }
-  for (let i = from; i < sets.length; i++) {
-    // Rounded to the minute it is shown in, so rows only redraw when the time changes.
-    result.set(sets[i].id, at ? clock(at) : null);
-    const length = offline.sets[sets[i].id]?.duration;
-    at = at && length ? at + length * 1000 + gap : null;
-  }
-  return result;
-}
-
 function renderPlayback() {
   const set = activeSet();
   const index = lineup.sets.findIndex(s => s.id === activeId);
@@ -127,11 +164,13 @@ function renderPlayback() {
   document.querySelector('.deck').classList.toggle('is-playing', playing);
   const loadingSet = lineup.sets.find(s => s.id === engine.loadingSetId);
   const onBreak = engine.phase === 'break';
-  $('deck-status').textContent = onBreak ? `BREAK · ${(next?.dj || 'NEXT DJ').toUpperCase()} IN ${formatTime(Math.max(0, (engine.breakUntil - Date.now()) / 1000))}`
+  const holding = engine.phase === 'hold' && ['pause', 'pending'].includes(set?.source);
+  $('deck-status').textContent = holding ? (set?.source === 'pending' ? 'MISSING MUSIC · PLAY SKIPS THIS SLOT' : 'PAUSED · WAITING FOR MANUAL START') : onBreak ? `BREAK · ${(next?.dj || 'NEXT DJ').toUpperCase()} IN ${formatTime(Math.max(0, (engine.breakUntil - Date.now()) / 1000))}`
     : loadingSet ? `GETTING ${loadingSet.dj.toUpperCase()} READY` : busy || engine.phase === 'loading' ? 'GETTING THE MUSIC READY' : set ? playing ? 'LIVE FROM THE BOOTH' : engine.phase === 'finished' ? 'SET FINISHED' : engine.phase === 'stopped' ? 'STOPPED · PLAY TO RESTART THIS SET' : engine.phase === 'error' && engine.resumable ? 'STOPPED · PLAY TO PICK UP WHERE IT LEFT OFF' : 'TAKING A BREATHER' : 'READY WHEN YOU ARE';
-  $('source-label').textContent = set ? ({spotify:'SPOTIFY',youtube:'YOUTUBE',file:'LOCAL AUDIO',soundcheck:'SOUND CHECK'})[set.source] : 'THE BOOTH / 01';
-  $('now-dj').textContent = set ? set.dj : 'Your night. Your lineup.';
-  $('now-title').textContent = set ? set.title || set.filename || 'Good music, good company.' : 'Add the first DJ to get things rolling.';
+  $('source-label').textContent = set ? ({pause:'LIVE EVENT',pending:'NEEDS MUSIC',spotify:'SPOTIFY',youtube:'YOUTUBE',file:'LOCAL AUDIO',soundcheck:'SOUND CHECK'})[set.source] : 'THE BOOTH / 01';
+  if (!set && lineup.sets.length) $('deck-status').textContent = 'READY · ' + lineup.name.toUpperCase();
+  $('now-dj').textContent = set ? set.dj : lineup.sets.length ? lineup.name : 'Your night. Your lineup.';
+  $('now-title').textContent = set ? set.title || set.filename || (holding ? 'Press Play when it’s time to continue.' : 'Good music, good company.') : lineup.sets.length ? 'Choose a slot or press Play to begin.' : 'Add the first DJ to get things rolling.';
   $('track-meta').hidden = !['spotify', 'youtube'].includes(set?.source) || !engine.trackName;
   $('track-name').textContent = set ? `${engine.trackName}${engine.trackCount > 1 ? ` · ${engine.trackIndex + 1} / ${engine.trackCount}` : ''}` : '';
   $('spotify-cover').hidden = true;
@@ -140,6 +179,11 @@ function renderPlayback() {
   $('play-pause').setAttribute('aria-label', loadingSet ? `Cancel loading ${loadingSet.dj}` : onBreak ? 'Start the next DJ now' : playing ? 'Pause' : 'Play');
   $('play-pause').title = loadingSet ? 'Cancel loading' : onBreak ? 'Start the next DJ now' : '';
   $('play-pause').disabled = loadingSet ? !ownsPlayback || cancelling : busy || !ownsPlayback || (!set && !lineup.sets.length);
+  if (holding) {
+    $('play-pause').disabled ||= !next;
+    $('play-pause').title = next ? 'Continue to ' + next.dj : 'End of lineup';
+    $('play-pause').setAttribute('aria-label', $('play-pause').title);
+  }
   const hasTracks = engine.trackCount > 1;
   $('prev-track').disabled = busy || !ownsPlayback || !hasTracks;
   $('next-track').disabled = busy || !ownsPlayback || !hasTracks;
@@ -153,13 +197,15 @@ function renderPlayback() {
 
 const command = (command, value) => api('/api/engine/command', { method: 'POST', body: JSON.stringify({ command, value }) });
 function applyEngine(value) {
+  const wasBusy = playbackInUse();
   engine = value; activeId = engine.setId; playing = engine.phase === 'playing';
   completed = new Set(engine.completed || []);
   if (document.activeElement !== $('break-seconds')) $('break-seconds').value = engine.breakSeconds ?? 0;
   if (engine.error) showError(engine.error);
   showSkips();
   updateProgress(engine.position || 0, engine.duration || 0);
-  renderLineup(); renderPlayback(); renderConnection();
+  renderLineup(); renderPlayback();
+  if (wasBusy !== playbackInUse() || !connectionRendered) renderConnection();
 }
 // Skipped tracks are not errors: the music carries on. Say what was skipped, once.
 function showSkips() {
@@ -184,34 +230,49 @@ async function claimLease(takeover) {
 async function claim(takeover = false) {
   const before = ownsPlayback;
   await claimLease(takeover);
-  if (ownsPlayback && !before) fileDeck.apply(latestDeck); // Pick up whatever should be playing now.
+  if (ownsPlayback && !before) {
+    fileDeck.apply(latestDeck);
+    $('error').hidden = true;
+    renderPlayback(); renderConnection();
+  } // Pick up whatever should be playing now.
 }
 function loseControl() {
-  ownsPlayback = false; fileDeck.release(); $('observer').hidden = false; renderPlayback();
+  ownsPlayback = false; fileDeck.release(); $('observer').hidden = false; renderPlayback(); renderConnection();
 }
 window.addEventListener('pagehide', () => {
   clearInterval(heartbeat); fileDeck.release();
   if (ownsPlayback && token) fetch(endpoint('/api/release'), { method: 'POST', keepalive: true,
     headers: { 'X-Booth-Token': token, 'X-Booth-Owner': controllerId } }).catch(() => {});
 });
-$('take-control').onclick = async () => { await claim(true); if (ownsPlayback) toast('You have the decks. Click Play to enable this page’s audio.'); };
+$('check-control').onclick = $('take-control').onclick = async () => { await claim(true); if (ownsPlayback) toast('You have the decks. Click Play to enable this page’s audio.'); };
+let connectionRendered = false, lastSpotifyRows;
+function playbackInUse() {
+  return Boolean(engine.deck || engine.loadingSetId || engine.phase === 'break');
+}
 function renderConnection() {
-  const sets = lineup.sets.map(set => offline.sets[set.id]).filter(Boolean);
+  connectionRendered = true;
+  const sets = lineup.sets.filter(s => s.source !== 'pause').map(set => offline.sets[set.id] || { ready: false });
   const ready = sets.filter(item => item.ready).length;
+  const saved = sets.filter(item => item.saved && !item.ready).length;
   const allReady = sets.length > 0 && ready === sets.length;
   const job = offline.job;
   $('connection-button').classList.toggle('ready', allReady);
   $('connection-label').textContent = job ? (job.kind === 'check' ? 'Checking offline…' : 'Preparing offline…')
-    : !sets.length ? 'Offline setup' : allReady ? 'Ready offline' : `${ready} of ${sets.length} ready offline`;
+    : !sets.length ? 'Offline setup' : allReady ? 'Ready offline' : saved ? (ready ? `${ready} ready · ${saved} to check` : `${saved} playlists saved · Check offline`) : `${ready} of ${sets.length} ready offline`;
   $('offline-status').textContent = allReady ? 'Ready for a night with no internet.' : 'Get ready for a night with no internet.';
   $('offline-description').textContent = sets.length ? `${ready} of ${sets.length} sets ready offline.` : 'Add DJs first, then prepare them here.';
   $('offline-summary').textContent = allReady ? 'Every set is ready to play offline.' : sets.length ? `${ready} of ${sets.length} sets ready offline. The lineup shows what each one still needs.` : 'Add DJs to the lineup first.';
+  if (saved) {
+    const summary = [ready && `${ready} ready offline`, `${saved} Spotify playlists saved for offline checking`,
+      sets.length > ready + saved && `${sets.length - ready - saved} sets still need attention`].filter(Boolean).join(' · ');
+    $('offline-description').textContent = $('offline-summary').textContent = summary;
+  }
   document.querySelector('#setup-dialog .setup-state').classList.toggle('ready', allReady);
   $('setup-open').innerHTML = allReady ? 'Review ↗' : 'Set up ↗';
   const ma = offline.musicAssistant || {};
-  $('ma-state').textContent = ma.connected ? 'Music Assistant connected: Spotify playlists can be read.'
+  $('ma-state').textContent = offline.spotifyWeb?.connected && !ma.connected ? 'Booth can read accessible playlists directly through Spotify.' : ma.connected ? 'Music Assistant connected: Spotify playlists can be read.'
     : ma.configured ? 'Music Assistant is not answering. Start it (bash music-assistant-trial/start.sh) to read Spotify playlists.' : 'Spotify playlists are read through your local Music Assistant. Connect it once.';
-  $('connect-engine').hidden = Boolean(ma.connected);
+  $('connect-engine').hidden = Boolean(ma.connected || offline.spotifyWeb?.connected);
   const web = offline.spotifyWeb || {};
   $('spotify-web-off').hidden = Boolean(web.connected); $('spotify-web-on').hidden = !web.connected;
   if (web.redirectUri) $('spotify-redirect').textContent = web.redirectUri;
@@ -220,10 +281,17 @@ function renderConnection() {
   $('job-box').hidden = !job;
   $('job-label').textContent = job ? `${job.kind === 'check' ? 'Checking' : 'Preparing'}: ${job.label}` : '';
   $('prepare-offline').disabled = Boolean(job) || !ownsPlayback;
-  $('check-offline').disabled = Boolean(job) || !ownsPlayback;
+  $('check-offline').disabled = Boolean(job) || !ownsPlayback || playbackInUse();
+  $('stop-for-check').hidden = !playbackInUse() || !ownsPlayback || Boolean(job);
+  $('stop-for-check').disabled = Boolean(engine.loadingSetId);
+  $('check-control').hidden = ownsPlayback;
   const spotifySets = lineup.sets.filter(set => set.source === 'spotify');
-  $('spotify-list').innerHTML = spotifySets.length ? spotifySets.map(set => `<div class="spotify-row"><span><b>${esc(set.dj)}</b><small>${esc(offline.sets[set.id]?.label || '')}</small></span><button class="text-button" data-open-spotify="${set.id}">Open in Spotify ↗</button></div>`).join('')
+  const spotifyRows = spotifySets.length ? spotifySets.map(set => `<div class="spotify-row"><span><b>${esc(set.dj)}</b><small>${esc(offline.sets[set.id]?.label || '')}</small>${offline.sets[set.id]?.saved ? `<label class="verified"><input type="checkbox" data-tested="${set.id}" ${offline.sets[set.id].confirmed ? 'checked' : ''} ${job || !ownsPlayback ? 'disabled' : ''}> I tested this playlist offline</label>` : ''}</span><button class="text-button" data-open-spotify="${set.id}">Open in Spotify ↗</button></div>`).join('')
     : '<p class="field-help">No Spotify sets in the lineup.</p>';
+  if (spotifyRows !== lastSpotifyRows) {
+    $('spotify-list').innerHTML = spotifyRows;
+    lastSpotifyRows = spotifyRows;
+  }
 }
 // Must run directly in the click: browsers only allow sound after a user gesture.
 function enableAudio() { fileDeck.unlock(Number($('volume').value)); }
@@ -250,6 +318,7 @@ async function cancelLoad() {
 async function togglePlayback() {
   if (engine.loadingSetId) return cancelLoad();
   if (busy || !ownsPlayback) return;
+  if (engine.phase === 'hold' && activeSet() && !['pause', 'pending'].includes(activeSet().source)) return startSet(activeId);
   if (!activeSet() || ['error', 'finished', 'stopped'].includes(engine.phase)) return startSet(engine.failedSetId || activeId || lineup.sets[0]?.id, { resume: true });
   if (!playing) enableAudio();
   await runCommand(playing ? 'pause' : 'resume');
@@ -309,32 +378,39 @@ $('soundcheck').onclick = async () => {
 };
 function sourceChanged() {
   const source = document.querySelector('input[name=source]:checked').value;
-  $('link-field').hidden = source === 'file'; $('file-field').hidden = source !== 'file';
-  $('spotify-options').hidden = true;
-  $('url-input').required = source !== 'file';
+  const link = ['spotify', 'youtube'].includes(source);
+  $('dj-label').textContent = source === 'pause' ? 'Event name' : 'DJ name';
+  $('dj-input').placeholder = source === 'pause' ? 'e.g. Midnight countdown' : 'e.g. DJ Rourou';
+  $('link-field').hidden = !link; $('file-field').hidden = source !== 'file';
+  $('shuffle-field').hidden = source !== 'spotify';
+  $('spotify-options').hidden = source !== 'spotify' || $('shuffle').checked;
+  $('url-input').required = link;
   $('url-input').placeholder = source === 'spotify' ? 'Paste a Spotify playlist link' : 'Paste a YouTube or YouTube Music link';
   $('link-help').textContent = source === 'spotify' ? 'Use a playlist the host’s Spotify account can access.' : 'Public playlists and individual videos. Unavailable items need fixing before the set can play.';
 }
-function openSetForm(id) {
+let formRevision;
+function openSetForm(id, initialSource = 'spotify') {
+  formRevision = lineup.revision;
   const set = lineup.sets.find(s => s.id === id);
   $('set-form').reset(); $('edit-id').value = id || ''; $('form-error').hidden = true;
-  $('spotify-options').open = false;
+  $('spotify-options').open = false; $('shuffle').checked = Boolean(set?.shuffle);
   $('file-label').textContent = set?.filename || 'Choose your mix';
   $('dj-input').value = set?.dj || ''; $('title-input').value = set?.title || '';
   $('url-input').value = set?.url || ''; $('final-track-input').value = set?.finalTrack || '';
-  document.querySelector(`input[name=source][value="${set?.source === 'soundcheck' ? 'file' : set?.source || 'spotify'}"]`).checked = true;
-  $('form-title').textContent = set ? 'Fine-tune the set.' : 'Who’s on next?';
+  document.querySelector(`input[name=source][value="${set?.source === 'soundcheck' ? 'file' : set?.source || initialSource}"]`).checked = true;
+  $('form-title').textContent = set ? 'Edit lineup slot' : initialSource === 'pause' ? 'Plan a pause' : 'Who’s on next?';
   $('save-set').innerHTML = set ? 'Save changes <span>→</span>' : 'Add to the lineup <span>→</span>';
   $('delete-set')?.remove();
   if (set) {
     const remove = document.createElement('button'); remove.id = 'delete-set'; remove.type = 'button'; remove.className = 'text-button'; remove.textContent = 'Remove this set';
-    remove.onclick = async () => { try { await saveLineup(lineup.sets.filter(s => s.id !== id)); $('set-dialog').close(); } catch (error) { $('form-error').textContent = error.message; $('form-error').hidden = false; } };
+    remove.onclick = async () => { try { await saveLineup(lineup.sets.filter(s => s.id !== id), {}, formRevision); $('set-dialog').close(); } catch (error) { $('form-error').textContent = error.message; $('form-error').hidden = false; } };
     $('set-form').append(remove);
   }
   sourceChanged(); $('set-dialog').showModal();
 }
 for (const id of ['add-set', 'first-set', 'add-another']) $(id).onclick = () => openSetForm();
 for (const button of document.querySelectorAll('[data-close]')) button.onclick = () => $(button.dataset.close).close();
+$('shuffle').onchange = sourceChanged;
 for (const input of document.querySelectorAll('input[name=source]')) input.onchange = sourceChanged;
 $('file-input').onchange = () => $('file-label').textContent = $('file-input').files[0]?.name || 'Choose your mix';
 $('url-input').addEventListener('input', () => {
@@ -352,13 +428,14 @@ $('set-form').onsubmit = async event => {
     if (!set.dj) throw new Error('Give this DJ a name.');
     if (source === 'spotify') {
       set.url = spotifyUri($('url-input').value);
-      set.finalTrack = $('final-track-input').value.trim() ? spotifyUri($('final-track-input').value, 'track') : '';
+      set.shuffle = $('shuffle').checked;
+      set.finalTrack = !set.shuffle && $('final-track-input').value.trim() ? spotifyUri($('final-track-input').value, 'track') : '';
       if (!set.url) throw new Error('Paste a Spotify playlist link, rather than a track or album.');
-      if ($('final-track-input').value.trim() && !set.finalTrack) throw new Error('The final-track link must point to a Spotify track.');
+      if (!set.shuffle && $('final-track-input').value.trim() && !set.finalTrack) throw new Error('The final-track link must point to a Spotify track.');
     } else if (source === 'youtube') {
       set.url = $('url-input').value.trim();
       if (!youtubeSource(set.url)) throw new Error('Paste a valid YouTube or YouTube Music playlist/video link.');
-    } else {
+    } else if (source === 'file') {
       const file = $('file-input').files[0];
       if (file) {
         if (file.size > 1024 ** 3) throw new Error('Choose a file smaller than 1 GB.');
@@ -368,7 +445,7 @@ $('set-form').onsubmit = async event => {
       else if (existing?.source === 'soundcheck') set.source = 'soundcheck';
       else throw new Error('Choose an audio file first.');
     }
-    await saveLineup(existing ? lineup.sets.map(s => s.id === id ? set : s) : [...lineup.sets, set]);
+    await saveLineup(existing ? lineup.sets.map(s => s.id === id ? set : s) : [...lineup.sets, set], {}, formRevision);
     $('set-dialog').close(); toast(existing ? 'Set updated.' : `${set.dj} is on the lineup.`);
   } catch (error) { $('form-error').textContent = error.message; $('form-error').hidden = false; }
   finally { button.disabled = false; button.innerHTML = existing ? 'Save changes <span>→</span>' : 'Add to the lineup <span>→</span>'; }
@@ -379,6 +456,7 @@ $('sets').onclick = async event => {
   if (!row) return;
   const id = row.dataset.id;
   try {
+    if (button.dataset.action === 'play' && id === activeId && engine.phase === 'hold' && ['pause', 'pending'].includes(activeSet()?.source)) return;
     if (button.dataset.action === 'play') return id === activeId && !engine.loadingSetId ? togglePlayback() : startSet(id);
     if (button.dataset.action === 'edit') return openSetForm(id);
     const index = lineup.sets.findIndex(s => s.id === id);
@@ -409,6 +487,7 @@ $('connect-engine').onclick = async () => {
   } catch (error) { showError(error.message); }
 };
 async function startJob(path) {
+  setupMessage('');
   try { offline = await api(path, { method: 'POST', body: '{}' }); renderConnection(); renderLineup(); }
   catch (error) { showError(error.message); }
 }
@@ -423,8 +502,20 @@ $('disconnect-spotify').onclick = () => api('/api/spotify/disconnect', { method:
 if (location.hash === '#spotify-connected') toast('Spotify connected. Online, Spotify sets now start without the Spotify window.');
 else if (location.hash.startsWith('#spotify-error=')) showError(decodeURIComponent(location.hash.slice('#spotify-error='.length)));
 if (location.hash.startsWith('#spotify-')) history.replaceState(null, '', location.pathname + location.search);
+$('stop-for-check').onclick = () => runCommand('stop');
 $('check-offline').onclick = () => startJob('/api/offline/check');
 $('cancel-job').onclick = () => api('/api/offline/cancel', { method: 'POST', body: '{}' }).catch(error => showError(error.message));
+$('spotify-list').onchange = async event => {
+  const input = event.target;
+  if (!input.dataset.tested) return;
+  input.disabled = true;
+  try {
+    offline = await api('/api/offline/confirm', { method: 'POST', body: JSON.stringify({
+      setId: input.dataset.tested, confirmed: input.checked, revision: lineup.revision
+    }) });
+    renderLineup(); renderConnection();
+  } catch (error) { lastSpotifyRows = null; renderConnection(); showError(error.message); }
+};
 $('spotify-list').onclick = event => {
   const button = event.target.closest('[data-open-spotify]');
   if (button) api('/api/offline/open-spotify', { method: 'POST', body: JSON.stringify({ setId: button.dataset.openSpotify }) })
@@ -439,11 +530,11 @@ function jobFinished(result) {
     $('skip-notice').hidden = false;
   }
   if (result.problems?.length) showError(`${result.kind === 'check' ? 'Offline check' : 'Preparing'}: ${result.problems.join(' · ')}`);
-  else toast(result.kind === 'check' ? 'Offline check passed. Every set played without internet.' : 'Prepared. Now download the Spotify playlists, then check offline.');
+  else toast(result.kind === 'check' ? 'Offline check complete. Review any skipped tracks before the event.' : 'Prepared. Now download the Spotify playlists, then check offline.');
 }
 document.addEventListener('keydown', event => {
   // Space never cancels a load by accident; that takes a deliberate click.
-  if (event.code !== 'Space' || engine.loadingSetId || event.target.matches('input,textarea,button,summary,a') || document.querySelector('dialog[open]')) return;
+  if (event.code !== 'Space' || engine.loadingSetId || event.target.matches('select,input,textarea,button,summary,a') || document.querySelector('dialog[open]')) return;
   event.preventDefault(); togglePlayback();
 });
 async function init() {
@@ -456,7 +547,10 @@ async function init() {
     // wants a click before sound, Booth reports it and Play continues.
     if (ownsPlayback) fileDeck.apply(latestDeck);
     const events = new EventSource(endpoint('/api/events'));
-    events.addEventListener('lineup', event => { lineup = JSON.parse(event.data); renderLineup(); renderPlayback(); });
+    events.addEventListener('lineup', event => {
+      lineup = JSON.parse(event.data);
+      setupMessage(''); renderLineup(); renderPlayback(); renderConnection();
+    });
     events.addEventListener('engine', event => applyEngine(JSON.parse(event.data)));
     events.addEventListener('owner', event => { if (JSON.parse(event.data).id !== controllerId && ownsPlayback) loseControl(); });
     events.addEventListener('deck', event => { latestDeck = JSON.parse(event.data); if (ownsPlayback) fileDeck.apply(latestDeck); });

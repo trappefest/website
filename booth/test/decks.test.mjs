@@ -175,3 +175,55 @@ test('after switching back once, Booth leaves Spotify alone if the host opens it
   await new Promise(resolve => setTimeout(resolve, 80));
   assert.equal(reopened.length, 1); assert.equal(current, '/Applications/Spotify.app');
 });
+
+test('native shuffle follows the actual order without reopening Spotify or reporting skips', async () => {
+  const app = fakeApp(), deck = new SpotifyDeck(app), queue = [...tracks];
+  await deck.begin({tracks:queue, context, shuffle:true});
+  assert.deepEqual(app.calls[0], ['setup', undefined, true]);
+  for (const [i, id] of [ids[0],ids[2],ids[1]].entries()) {
+    Object.assign(app.now,{state:'playing',shuffling:true,id,position:1});
+    const report = await deck.status();
+    assert.equal(report.index,i);
+    assert.deepEqual(report.passed,[]);
+    assert.equal(queue[i].spotifyId,id);
+  }
+  app.now.id = ids[0];
+  assert.equal((await deck.status()).state,'ended');
+  assert.deepEqual(app.calls.filter(c=>c[0]==='play').map(c=>c[1]),[ids[0]]);
+  assert.equal(app.calls.at(-1)[0],'pause');
+});
+
+test('shuffled Next uses the existing queue and rejects unrelated music', async () => {
+  const app = fakeApp(), deck = new SpotifyDeck(app);
+  await deck.begin({tracks:[...tracks], context, shuffle:true});
+  await deck.status();
+  await deck.startTrack(1);
+  assert.equal(app.calls.at(-1)[0],'next');
+  app.now.id = ids[2];
+  assert.equal((await deck.status()).index,1);
+  app.now.id = 'z'.repeat(22);
+  assert.match((await deck.status()).outside,/left this shuffled playlist/);
+});
+
+test('a host pause near the end of the final Spotify track never ends the set', async () => {
+  const { app, deck } = await started(2);
+  Object.assign(app.now, { id: ids[2], position: 99 });
+  await deck.status();
+  await deck.pause();
+  assert.equal((await deck.status()).state, 'paused');
+  assert.equal(deck.endTimer, null);
+  await deck.resume();
+  app.now.state = 'playing';
+  assert.equal((await deck.status()).state, 'playing');
+  await deck.stop();
+});
+
+test('late page reports cannot displace a newer playback instruction', async () => {
+  const deck = new BrowserDeck();
+  await deck.begin({ tracks });
+  const before = deck.seq;
+  await deck.pause();
+  deck.receive({ seq: deck.seq, index: 0, state: 'paused' });
+  deck.receive({ seq: before, index: 0, state: 'playing' });
+  assert.equal((await deck.status()).state, 'paused');
+});

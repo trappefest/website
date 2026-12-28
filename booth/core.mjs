@@ -36,3 +36,40 @@ export function formatTime(seconds) {
   const s = Math.floor(seconds);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
+
+// Imported times describe a duration, never a fixed start or an automatic cue.
+function plannedSeconds(title) {
+  const match = /^(\d{1,2}):([0-5]\d)\s*[-–—]\s*(\d{1,2}):([0-5]\d)\b/.exec(title || '');
+  if (!match || +match[1] > 23 || +match[3] > 23) return null;
+  const minutes = (match[3] - match[1]) * 60 + (+match[4] - +match[2]);
+  return ((minutes + 1440) % 1440) * 60 || null;
+}
+
+export function startEstimates(sets, metadata, engine, now = Date.now()) {
+  const result = new Map();
+  const current = sets.findIndex(set => set.id === engine.setId);
+  const manual = set => set.source === 'pause' || set.source === 'pending';
+  const gap = (engine.breakSeconds || 0) * 1000;
+  let at = now, earliest = false;
+  const add = seconds => {
+    if (Number.isFinite(seconds)) at += seconds * 1000;
+    else earliest = true;
+  };
+  if (current >= 0) {
+    // During a hold, project from a manual restart right now.
+    if (engine.phase === 'break') at = Math.max(now, engine.breakUntil || now);
+    else if (!['finished', 'hold'].includes(engine.phase)) {
+      add(engine.setRemaining);
+      if (sets[current + 1] && !manual(sets[current + 1])) at += gap;
+    }
+  }
+  for (let i = current + 1; i < sets.length; i++) {
+    const set = sets[i];
+    const measured = !manual(set) && metadata[set.id]?.duration;
+    const seconds = measured || plannedSeconds(set.title);
+    result.set(set.id, { at, earliest, seconds, planned: !measured && Boolean(seconds) });
+    add(seconds);
+    if (!manual(set) && sets[i + 1] && !manual(sets[i + 1])) at += gap;
+  }
+  return result;
+}

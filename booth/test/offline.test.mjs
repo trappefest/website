@@ -98,7 +98,7 @@ test('Prepare offline saves Spotify track lists and downloads YouTube audio, lis
   assert.deepEqual(youtube.unavailable.map(u => [u.name, u.reason]), [['Hidden', 'private, deleted or without a fixed length'], ['Broken', 'it was not downloaded']]);
   const status = library.status();
   assert.equal(status.sets['youtube-set'].label, 'PLAYS ONLINE · 1 OF 2 DOWNLOADED');
-  assert.equal(status.sets['spotify-set'].label, 'PLAYS ONLINE · NOT CHECKED OFFLINE');
+  assert.equal(status.sets['spotify-set'].label, 'TRACK LIST SAVED · CHECK OFFLINE');
   assert.ok(JSON.parse(await readFile(path.join(dir, 'offline.json'), 'utf8')).sets['spotify-set'].tracks);
   // A changed link makes the saved list stale rather than silently wrong.
   assert.equal(library.manifest({ ...sets[0], url: 'spotify:playlist:' + 'q'.repeat(22) }), null);
@@ -133,7 +133,7 @@ test('online, a Spotify set that was never prepared reads and saves its track li
   const { library } = await fixture(t);
   const spotify = await library.tracksFor(sets[0]);
   assert.deepEqual(spotify.tracks.map(t => t.name), ['One', 'Two']);
-  assert.equal(library.status().sets['spotify-set'].label, 'PLAYS ONLINE · NOT CHECKED OFFLINE');
+  assert.equal(library.status().sets['spotify-set'].label, 'TRACK LIST SAVED · CHECK OFFLINE');
 });
 
 test('online, YouTube needs no preparing: downloaded tracks play from the laptop and the rest streams', async t => {
@@ -215,4 +215,55 @@ test('saves that overlap are written one after another, ending with the latest d
   library.data.sets.a = { n: 3 };
   await Promise.all([first, second, library.save()]);
   assert.deepEqual(JSON.parse(await readFile(path.join(dir, 'offline.json'), 'utf8')).sets.a, { n: 3 });
+});
+
+test('Spotify Web can prepare without Music Assistant. Host confirmation follows only the same tracks', async t => {
+  const { library, app } = await fixture(t);
+  library.musicAssistant.state.connected = false;
+  const items = [{ id: spotifyIds[0], name: 'One', available: true, duration: 120 }];
+  app.web = {state: {connected: true}, playlistTracks: async () => [...items]};
+  const set = sets[0];
+  await library.prepareSpotify(set);
+  assert.equal(library.readiness(set).saved, true);
+  assert.equal(library.readiness(set).ready, false);
+  await library.confirmOffline(set.id, true);
+  await library.prepareSpotify(set);
+  assert.equal(library.readiness(set).confirmed, true);
+  await library.confirmOffline(set.id, false);
+  assert.equal(library.readiness(set).ready, false);
+  await library.confirmOffline(set.id, true);
+  items.push({...items[0], id:spotifyIds[1]});
+  await library.prepareSpotify(set);
+  assert.equal(library.readiness(set).ready, false);
+  library.manifest(set).check = { missing: [spotifyIds[0]] };
+  await assert.rejects(library.confirmOffline(set.id, true));
+});
+
+test('offline verification is invalidated when a track becomes playable again', async t => {
+  const { library } = await fixture(t);
+  const set = sets[0];
+  await library.prepareSpotify(set);
+  const entry = library.manifest(set);
+  entry.check = { missing: [] };
+  entry.tracks[0].available = false;
+  await library.prepareSpotify(set);
+  assert.equal(library.readiness(set).ready, false);
+});
+
+test('the online probe must not let a new playback session race an offline check', async t => {
+  const { library, app } = await fixture(t);
+  let active = false;
+  library.isPlaying = () => active;
+  library.tools.online = async () => { active = true; return false; };
+  await assert.rejects(library.startCheck(), /Stop playback/);
+  assert.equal(library.job, null);
+  assert.deepEqual(app.calls, []);
+});
+
+test('an interrupted mute still restores Spotify volume', async t => {
+  const { library, app } = await fixture(t);
+  await library.prepareSpotify(sets[0]);
+  app.setup = async () => { throw new Error('Spotify unavailable'); };
+  await assert.rejects(library.checkAll(new AbortController().signal), /Spotify unavailable/);
+  assert.deepEqual(app.calls.at(-1), ['setVolume', 60]);
 });

@@ -28,6 +28,8 @@ try { lineup = JSON.parse(await readFile(path.join(dataDir, 'lineup.json'), 'utf
 catch (error) { if (error.code !== 'ENOENT') throw new Error('Cannot read saved lineup. Restore .data/lineup.json before starting.'); }
 const clients = new Set();
 let lease = null;
+lineup.name ??= 'My lineup';
+lineup.others ??= [];
 let saving = false;
 // Spotify sets play in the Spotify app; files and downloaded YouTube audio play
 // in the controlling Booth page. Nothing needs the internet on the night.
@@ -45,8 +47,8 @@ await musicAssistant.init();
 const engine = new BoothEngine({ getLineup: () => lineup, hasController: () => lease && lease.expires > Date.now(),
   decks: { spotify: new SpotifyDeck(spotifyApp), browser: browserDeck },
   library: { tracksFor: set => library.tracksFor(set) } });
-const library = new OfflineLibrary({ dataDir, root, getLineup: () => lineup, musicAssistant, spotify: spotifyApp,
-  isPlaying: () => Boolean(engine.deck) && ['playing', 'loading', 'paused'].includes(engine.state.phase),
+const library = new OfflineLibrary({ dataDir, root, getLineup: () => ({ sets: lineup.sets.filter(s => s.source !== 'pause') }), musicAssistant, spotify: spotifyApp,
+  isPlaying: () => Boolean(engine.deck || engine.load || engine.locked || engine.waiting || engine.state.phase === 'break'),
   // BOOTH_OFFLINE=1 behaves as if there were no internet: useful for rehearsing the festival.
   tools: process.env.BOOTH_OFFLINE ? { online: async () => false } : {} });
 await library.init();
@@ -106,7 +108,8 @@ function cleanSet(set) {
     const uri = spotifyUri(set.url);
     const finalTrack = set.finalTrack ? spotifyUri(set.finalTrack, 'track') : '';
     if (!uri || (set.finalTrack && !finalTrack)) fail('Use a valid Spotify playlist or final-track link.');
-    return { ...common, url: uri, finalTrack };
+    if (set.shuffle === true && finalTrack) fail('Choose a final track or shuffle, not both.');
+    return { ...common, url: uri, finalTrack, ...(set.shuffle === true && { shuffle: true }) };
   }
   if (set.source === 'youtube') {
     if (!youtubeSource(set.url)) fail('Use a YouTube or YouTube Music playlist/video link.');
@@ -117,7 +120,7 @@ function cleanSet(set) {
     if (!/^[a-f0-9-]{36}\.(mp3|wav|ogg|m4a|aac|flac|webm|mp4)$/i.test(file) || !existsSync(path.join(dataDir, 'audio', file))) fail('Audio file missing. Attach it again.');
     return { ...common, file, filename: String(set.filename || 'Audio file').slice(0, 200) };
   }
-  if (set.source === 'soundcheck') return common;
+  if (['soundcheck', 'pause', 'pending'].includes(set.source)) return common;
   fail('Unknown source.');
 }
 const mime = { '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.html': 'text/html', '.css': 'text/css', '.mjs': 'text/javascript', '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.aac': 'audio/aac', '.flac': 'audio/flac', '.webm': 'audio/webm', '.opus': 'audio/ogg' };
@@ -196,10 +199,19 @@ const server = http.createServer(async (req, res) => {
       owner(req); library.startPrepare(); return json(res, 202, offlineStatus());
     }
     if (req.method === 'POST' && url.pathname === '/api/offline/check') {
-      owner(req); await library.startCheck(); return json(res, 202, offlineStatus());
+      owner(req);
+      if (process.env.BOOTH_OFFLINE) fail('Restart without BOOTH_OFFLINE and disconnect Wi-Fi for a real check.', 409);
+      await library.startCheck(); return json(res, 202, offlineStatus());
     }
     if (req.method === 'POST' && url.pathname === '/api/offline/cancel') {
       owner(req); library.cancel(); return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/offline/confirm') {
+      owner(req);
+      const input = await body(req);
+      if (saving || input.revision !== lineup.revision) fail('Lineup changed. Try again.', 409);
+      await library.confirmOffline(input.setId, input.confirmed);
+      return json(res, 200, offlineStatus());
     }
     if (req.method === 'POST' && url.pathname === '/api/offline/open-spotify') {
       const input = await body(req); await library.openInSpotify(String(input.setId || '')); return json(res, 200, { ok: true });
@@ -207,11 +219,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/engine/start') {
       owner(req); const input = await body(req);
       if (library.job?.kind === 'check') fail('The offline check is using Spotify. Wait for it, or cancel it.', 409);
+      if (saving) fail('Wait for the lineup to save.', 409);
       await engine.start(input.setId, input.autoAdvance !== false, { resume: input.resume === true, volume: Number(input.volume) });
       return json(res, 200, engine.snapshot());
     }
     if (req.method === 'POST' && url.pathname === '/api/engine/command') {
       owner(req); const input = await body(req);
+      if (library.job?.kind === 'check') fail('Wait for the offline check or cancel it.', 409);
+      if (saving && ['resume','set-next','set-previous'].includes(input.command)) fail('Wait for the lineup to save.', 409);
       await engine.command(input.command, input.value);
       if (input.command === 'break') await saveSettings();
       return json(res, 200, engine.snapshot());
@@ -252,19 +267,44 @@ const server = http.createServer(async (req, res) => {
       if (saving) fail('The lineup is being saved. Try again in a moment.', 409);
       if (input.revision !== lineup.revision) fail('The lineup changed in another tab. Your view has been refreshed; try again.', 409);
       if (!Array.isArray(input.sets) || input.sets.length > 200) fail('Maximum 200 sets.');
-      const sets = input.sets.map(cleanSet);
+      let sets = input.sets.map(cleanSet);
+      let { name, others } = lineup;
+      const switching = input.switchTo !== undefined || input.create !== undefined;
+      if (switching) {
+        if (engine.deck || engine.locked || engine.waiting || engine.load || engine.state.phase === 'break' || library.job)
+          fail('Finish playback and offline preparation before switching lineups.', 409);
+        const target = input.create ?? input.switchTo;
+        if (typeof target !== 'string' || !target.trim() || target.length > 60) fail('Choose a lineup name.');
+        const saved = [...others, { name, sets: lineup.sets }];
+        const found = saved.find(n => n.name === target.trim());
+        if (input.create !== undefined && (found || saved.length >= 50)) fail('Choose a unique name. Maximum 50 lineups.');
+        if (input.create === undefined && !found) fail('Unknown lineup.');
+        name = target.trim();
+        sets = found?.sets ?? [];
+        others = saved.filter(n => n !== found);
+      } else if (others.some(n => n.sets.some(s => sets.some(t => t.id === s.id)))) fail('Set ID belongs to another lineup.');
       if (new Set(sets.map(s => s.id)).size !== sets.length) fail('Duplicate set IDs.');
-      // Reserve the next revision before awaiting disk I/O; simultaneous writes cannot both pass.
-      const previous = lineup;
-      const next = { revision: lineup.revision + 1, sets };
+      // Timed handovers use the current slot as an anchor. Preserve it while
+      // still allowing the host to reorder future sets during playback.
+      if (!switching && (engine.deck || engine.load || engine.state.phase === 'break')) {
+        for (const id of [engine.state.setId, engine.state.loadingSetId].filter(Boolean)) {
+          const old = lineup.sets.find(s => s.id === id);
+          const updated = sets.find(s => s.id === id);
+          if (old && (!updated || JSON.stringify(cleanSet(old)) !== JSON.stringify(updated)))
+            fail('Finish this set before editing or removing it.', 409);
+        }
+      }
+      if (library.job) fail('Wait for offline setup to finish or cancel it before editing.', 409);
+      const next = { revision: lineup.revision + 1, name, sets, others };
       saving = true;
-      lineup = next;
+
       try {
         const temp = path.join(dataDir, `lineup-${next.revision}.tmp`);
         await writeFile(temp, JSON.stringify(next, null, 2));
         await rename(temp, path.join(dataDir, 'lineup.json'));
-      } catch (error) { lineup = previous; throw error; }
-      finally { saving = false; }
+      } finally { saving = false; }
+      lineup = next;
+      if (switching || (engine.state.phase === 'hold' && !sets.some(s => s.id === engine.state.setId))) engine.resetNight();
       broadcast('lineup', lineup); library.changed(); library.fillLengths();
       return json(res, 200, lineup);
     }

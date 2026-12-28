@@ -85,6 +85,32 @@ export class SpotifyWeb {
     }
     return response.status === 204 ? null : response.json().catch(() => null);
   }
+  // Read metadata only. Never replace a complete saved order with a partial page.
+  async playlistTracks(set) {
+    const id = set.url.split(':').at(-1);
+    if (!/^[a-zA-Z0-9]{22}$/.test(id)) throw issue('Invalid playlist.');
+    const tracks = [];
+    let total;
+    do {
+      const page = await this.api('GET', `/playlists/${id}/items?limit=50&offset=${tracks.length}`);
+      if (!page?.items?.length || page.offset !== tracks.length || !Number.isInteger(page.total)
+        || (total !== undefined && total !== page.total)) throw issue('Playlist incomplete or changed. Try again.');
+      total = page.total;
+      for (const row of page.items) {
+        const t = row.item ?? row.track;
+        if (!t || row.is_local || t.type !== 'track' || !/^[a-zA-Z0-9]{22}$/.test(t.id) || !t.duration_ms)
+          throw issue('Spotify could not identify every track. Check the playlist.');
+        const available = t.is_playable !== false;
+        tracks.push({ id: t.id, name: t.name, duration: Math.round(t.duration_ms / 1000), available,
+          ...(!available && { reason: 'unavailable on Spotify' }) });
+      }
+    } while (tracks.length < total);
+    if (tracks.length !== total) throw issue('Playlist length changed. Try again.');
+    if (!set.finalTrack) return tracks;
+    const end = tracks.findIndex(t => t.id === set.finalTrack.split(':').at(-1));
+    if (end < 0) throw issue('The marked final track is missing.');
+    return tracks.slice(0, end + 1);
+  }
   // The Spotify app on this Mac, as Spotify's servers see it: only a computer
   // with exactly this Mac's name counts, so a set never starts on another
   // computer signed in to the same account. If two share the name, Booth cannot

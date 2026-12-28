@@ -36,6 +36,9 @@ claim that playback works on another OS just because the UI and tests run.
 Read `README.md` and the current source before changing anything. Some historical
 trial notes describe a superseded design.
 
+- The active lineup and other named nights share one revision in `.data/lineup.json`.
+  Prepare and check each night separately. Live events and pending slots stop
+  auto advance. Only explicitly shuffled Spotify sets use native shuffle.
 - Booth owns the named DJ sets, their order, track transport, handovers and
   recovery. Preserve the existing custom Booth interface.
 - Spotify audio plays in the official Spotify desktop app. `spotify-app.mjs`
@@ -44,8 +47,8 @@ trial notes describe a superseded design.
 - Audio files and the current YouTube deck play through the Booth browser page.
   The existing online/offline behavior is documented in `README.md` and
   implemented in `offline.mjs` and `file-deck.mjs`.
-- Music Assistant currently reads Spotify playlist metadata during online
-  preparation. It is **not the current playback engine**. The default metadata
+- Spotify Web can read playlist metadata directly when Music Assistant is
+  unavailable. Music Assistant is an optional metadata source. Its default
   endpoint is `http://127.0.0.1:8095`.
 - `engine.mjs` implements set boundaries, automatic advance, cancellation,
   retry/skip rules and breaks between sets. `server.mjs` provides the API,

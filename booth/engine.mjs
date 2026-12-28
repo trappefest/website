@@ -69,9 +69,20 @@ export class BoothEngine extends EventEmitter {
     const aborted = new Promise((_, reject) => { onAbort = () => reject(loadCancelled()); signal.addEventListener('abort', onAbort, { once: true }); });
     try { return await Promise.race([work, aborted]); } finally { signal.removeEventListener('abort', onAbort); }
   }
+  resetNight(set = null, autoAdvance = this.state.autoAdvance) {
+    this.activeTracks = this.resumePoint = this.retry = null;
+    this.update({ phase: set ? 'hold' : 'idle', setId: set?.id ?? null, autoAdvance,
+      loadingSetId: null, failedSetId: null, deck: null, position: 0, duration: 0,
+      trackIndex: 0, trackCount: 0, trackName: '', resumable: false, error: null,
+      breakUntil: null, setRemaining: null, ...(!set && { completed: [], skipped: [] }) });
+  }
   async startInternal(setId, autoAdvance, resume = false) {
     const set = this.getLineup().sets.find(s => s.id === setId);
     if (!set) throw issue('This DJ is no longer in the lineup.');
+    if (['pause', 'pending'].includes(set.source)) {
+      await this.stopDeck();
+      return this.resetNight(set, autoAdvance);
+    }
     const load = new AbortController(); const { signal } = load;
     const before = { phase: this.state.phase, error: this.state.error };
     let replacing = false;
@@ -83,7 +94,20 @@ export class BoothEngine extends EventEmitter {
       // Read the saved set before stopping anything, so a set that cannot play
       // never interrupts the current one.
       const source = await this.step(this.library.tracksFor(set), signal);
-      const tracks = source.tracks;
+      const shuffle = set.source === 'spotify' && set.shuffle === true;
+      const tracks = [...source.tracks];
+      if (shuffle) {
+        // Start at a random track. The deck records Spotify’s actual order for recovery.
+        const order = point?.order;
+        if (order && order.length === tracks.length && order.every(t => tracks.some(x => x.spotifyId === t.spotifyId))) {
+          tracks.splice(0, tracks.length, ...order);
+        } else {
+          for (let i = tracks.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
+          }
+        }
+      }
       const deck = this.deckFor(set);
       checkpoint(); replacing = true;
       await this.stopDeck();
@@ -91,7 +115,7 @@ export class BoothEngine extends EventEmitter {
       this.deck = deck; this.activeTracks = tracks;
       const index = point ? Math.min(point.index, tracks.length - 1) : 0;
       const position = point && point.index < tracks.length ? Math.max(0, Math.floor(point.position - 3)) : 0;
-      await deck.begin({ tracks, context: source.context, volume: this.state.volume, index, position });
+      await deck.begin({ tracks, shuffle, context: source.context, volume: this.state.volume, index, position });
       checkpoint();
       this.update({ setId, failedSetId: null, loadingSetId: null, phase: 'loading', autoAdvance, trackCount: tracks.length,
         trackIndex: index, trackName: tracks[index].name, duration: tracks[index].duration, position, deck: set.source === 'spotify' ? 'spotify' : 'browser',
@@ -116,13 +140,21 @@ export class BoothEngine extends EventEmitter {
     } finally { if (this.load === load) this.load = null; }
   }
   async stopDeck() {
-    const deck = this.deck; this.deck = null;
-    if (deck) await deck.stop().catch(() => {});
+    // Never cue another deck until the old one acknowledges stop.
+    if (this.deck) {
+      try { await this.deck.stop(); }
+      catch (error) {
+        this.update({ phase: 'error', loadingSetId: null, error: 'Could not stop playback. Check the player before continuing.' });
+        throw error;
+      }
+    }
+    this.deck = null;
+    this.state.deck = null;
   }
   async fail(message, { resumable = false } = {}) {
     // Remember where the music stopped, so Play can pick up from there.
     if (this.activeTracks && this.state.setId) {
-      this.resumePoint = { setId: this.state.setId, index: this.state.trackIndex, position: this.state.position };
+      this.resumePoint = { order: this.activeTracks, setId: this.state.setId, index: this.state.trackIndex, position: this.state.position };
     }
     this.update({ phase: 'error', error: message, resumable: resumable && Boolean(this.resumePoint) });
     if (this.deck) await this.deck.pause().catch(() => {});
@@ -155,10 +187,14 @@ export class BoothEngine extends EventEmitter {
     finally { this.commandsInFlight = 0; }
   }
   async runCommand(command, value) {
+    if (command === 'stop') {
+      await this.stopDeck();
+      return this.resetNight();
+    }
     if (!this.state.setId) throw issue('Start a DJ set first.');
     const restart = ['stopped', 'finished', 'error'].includes(this.state.phase) || !this.deck;
     if (command === 'set-next' || command === 'set-previous') return this.changeSet(command === 'set-next' ? 1 : -1);
-    if (command === 'resume' && this.state.phase === 'break') return this.changeSet(1); // Play during a break: start the next DJ now.
+    if (command === 'resume' && ['break', 'hold'].includes(this.state.phase)) return this.changeSet(1); // Play during a break: start the next DJ now.
     if (command === 'resume' && restart) return this.startInternal(this.state.setId, this.state.autoAdvance, true);
     if (restart) throw issue('Press Play to start this set again first.');
     if (command === 'seek') {
@@ -185,7 +221,10 @@ export class BoothEngine extends EventEmitter {
     await this.check();
   }
   async changeSet(direction) {
-    const sets = this.getLineup().sets; const next = sets[sets.findIndex(s => s.id === this.state.setId) + direction];
+    const sets = this.getLineup().sets;
+    const here = sets.findIndex(s => s.id === this.state.setId);
+    if (here < 0) throw issue('The active DJ was removed. Choose another set.');
+    const next = sets[here + direction];
     if (next) return this.startInternal(next.id, this.state.autoAdvance);
     if (direction > 0) { await this.stopDeck(); this.update({ phase: 'finished', position: this.state.duration }); }
   }
@@ -195,7 +234,7 @@ export class BoothEngine extends EventEmitter {
     if (!this.state.autoAdvance) return;
     const sets = this.getLineup().sets, here = sets.findIndex(s => s.id === this.state.setId);
     // A break between sets: the next DJ starts automatically when it is over.
-    if (this.state.breakSeconds > 0 && here >= 0 && here + 1 < sets.length) {
+    if (!['pause', 'pending'].includes(sets[here + 1]?.source) && this.state.breakSeconds > 0 && here >= 0 && here + 1 < sets.length) {
       this.breakStartedAt = Date.now();
       return this.update({ phase: 'break', breakUntil: this.breakStartedAt + this.state.breakSeconds * 1000 });
     }

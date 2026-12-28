@@ -8,7 +8,7 @@ PORT="${PORT:-4317}"
 URL="http://127.0.0.1:$PORT/booth/"
 
 # A double-clicked file may not see the usual shell setup, so look for Node.
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$PWD/.runtime/node_modules/.bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 if ! command -v node >/dev/null 2>&1; then
   export NVM_DIR="$HOME/.nvm"
   [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1

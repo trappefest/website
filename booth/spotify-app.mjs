@@ -32,7 +32,7 @@ async function frontApp() {
   if (!asn) return '';
   return /"LSBundlePath"="([^"]+)"/.exec(await quietly('lsappinfo', ['info', '-only', 'bundlepath', asn]))?.[1] || '';
 }
-const FOCUS = { front: frontApp, reopen: app => quietly('open', ['-a', app]), watchFor: 6000, settle: 800, every: 100,
+const FOCUS = { front: frontApp, reopen: app => quietly('open', ['-a', app]), watchFor: 6000, settle: 180, every: 50,
   log: message => console.log(message) };
 const appName = app => path.basename(app, '.app');
 
@@ -79,15 +79,15 @@ end tell`);
     return { running: true, state, id: String(uri).split(':').at(-1), position: Number(position) / 1000,
       duration: Number(duration) / 1000, shuffling: shuffling === 'true', repeating: repeating === 'true', name: name.join('\t') };
   }
-  // Booth owns the order: no shuffle, no repeat.
-  async setup(volume) {
-    await this.tell(`set shuffling to false\nset repeating to false${Number.isFinite(volume) ? `\nset sound volume to ${Math.round(Math.max(0, Math.min(100, volume)))}` : ''}`);
+  // Use the desktop queue for shuffled sets so each track can advance in the background.
+  async setup(volume, shuffle = false) {
+    await this.tell(`set shuffling to ${shuffle ? 'true' : 'false'}\nset repeating to false${Number.isFinite(volume) ? `\nset sound volume to ${Math.round(Math.max(0, Math.min(100, volume)))}` : ''}`);
   }
   // Returns whether `position` was applied already.
-  async play(trackId, context, position = 0) {
+  async play(trackId, context, position = 0, { localOnly = false } = {}) {
     if (!TRACK.test(trackId) || !PLAYLIST.test(context)) throw failure('Invalid Spotify track or playlist.');
     // Online: start it through Spotify's servers, which leaves the app in the background.
-    if (this.web?.state.connected) {
+    if (!localOnly && this.web?.state.connected) {
       try { await this.web.play({ context, trackId, position }); this.startedRemotely = true; return { positioned: true }; }
       catch { /* Offline, or Spotify refused: start it through the app below. */ }
     }
