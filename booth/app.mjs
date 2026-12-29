@@ -33,7 +33,7 @@ const autoAdvance = () => $('auto-advance').checked;
 $('auto-advance').checked = localStorage.getItem('booth-auto') !== 'false';
 $('auto-advance').onchange = async () => {
   localStorage.setItem('booth-auto', String(autoAdvance()));
-  if (ownsPlayback && activeId) try { await command('auto', autoAdvance()); } catch (error) { showError(error.message); }
+  if (ownsPlayback && (activeId || engine.loadingSetId)) try { await command('auto', autoAdvance()); } catch (error) { showError(error.message); }
 };
 function setupMessage(message) {
   $('setup-result').textContent = message;
@@ -108,7 +108,7 @@ async function saveLineup(sets, action = {}, revision = lineup.revision) {
 
 let lineupRenderKey;
 function renderLineup() {
-  const key = JSON.stringify([lineup.revision, activeId, engine.phase, playing, busy, [...completed], offline.sets, engine.loadingSetId, engine.skipped?.length]);
+  const key = JSON.stringify([lineup.revision, activeId, engine.phase, engine.announcing, playing, busy, [...completed], offline.sets, engine.loadingSetId, engine.skipped?.length]);
   if (key === lineupRenderKey) return renderEstimates();
   lineupRenderKey = key;
   $('night').replaceChildren(...[lineup.name, ...(lineup.others || []).map(n => n.name)].sort().map(name => new Option(name, name)));
@@ -123,10 +123,10 @@ function renderLineup() {
     const source = { pause: 'Ⅱ Manual pause', pending: 'To add', spotify: 'Spotify', youtube: 'YouTube', file: 'Audio file', soundcheck: 'Sound check' }[set.source];
     const skips = engine.skipped?.filter(skip => skip.setId === set.id).length || 0;
     const missing = readiness?.unavailable?.length || 0;
-    const extras = `${set.shuffle ? ' · SHUFFLE' : ''}${missing ? ` · ${missing} UNAVAILABLE` : ''}${skips ? ` · ${skips} SKIPPED` : ''}`;
+    const extras = `${set.announce ? ' · INTRO' : ''}${set.shuffle ? ' · SHUFFLE' : ''}${missing ? ` · ${missing} UNAVAILABLE` : ''}${skips ? ` · ${skips} SKIPPED` : ''}`;
     return `<article class="set-row${active ? ' active' : ''}" draggable="true" data-id="${set.id}">
       <span class="grip" aria-hidden="true">⠿</span><span class="set-number">${String(i + 1).padStart(2, '0')}</span>
-      <div class="set-copy"><div class="set-title-line"><span class="set-dj">${esc(set.dj)}</span>${active ? (engine.phase === 'hold' ? '<span class="playing-tag">WAITING</span>' : '<span class="playing-tag"><i></i> ON THE DECKS</span>') : ''}</div><p class="set-subtitle">${esc(set.title || set.filename || (set.source === 'pause' ? 'Wait for manual start' : 'A little bit of everything.'))}</p><span class="source-badge"><i class="source-dot ${set.source}"></i>${source}</span><span class="set-readiness${readiness?.ready ? ' ready' : ''}">${set.id === engine.loadingSetId ? 'GETTING READY…' : completed.has(set.id) ? 'PLAYED' : esc(readiness?.label || '')}${extras}</span><span class="set-eta" data-eta="${set.id}"></span></div>
+      <div class="set-copy"><div class="set-title-line"><span class="set-dj">${esc(set.dj)}</span>${active ? (engine.phase === 'hold' ? '<span class="playing-tag">WAITING</span>' : '<span class="playing-tag"><i></i> ON THE DECKS</span>') : ''}</div><p class="set-subtitle">${esc(set.title || set.filename || (set.source === 'pause' ? 'Wait for manual start' : 'A little bit of everything.'))}</p><span class="source-badge"><i class="source-dot ${set.source}"></i>${source}</span><span class="set-readiness${readiness?.ready ? ' ready' : ''}">${set.id === engine.loadingSetId ? (engine.announcing ? 'INTRODUCING…' : 'GETTING READY…') : completed.has(set.id) ? 'PLAYED' : esc(readiness?.label || '')}${extras}</span><span class="set-eta" data-eta="${set.id}"></span></div>
       <div class="set-actions"><div class="row-move"><button data-action="up" aria-label="Move ${esc(set.dj)} up" ${i === 0 ? 'disabled' : ''}>↑</button><button data-action="down" aria-label="Move ${esc(set.dj)} down" ${i === lineup.sets.length - 1 ? 'disabled' : ''}>↓</button></div><button class="row-edit" data-action="edit" aria-label="Edit ${esc(set.dj)}" title="${active && engine.phase !== 'hold' ? 'Finish this set before editing' : 'Edit set'}" ${active && engine.phase !== 'hold' ? 'disabled' : ''}>⋯</button><button class="row-play" data-action="play" ${active && engine.phase === 'hold' && ['pause','pending'].includes(set.source) ? 'disabled' : ''} aria-label="${active && playing ? 'Pause' : 'Play'} ${esc(set.dj)}" ${busy ? 'disabled' : ''}>${icon(active && playing ? 'pause' : 'play')}</button></div></article>`;
   }).join('');
   renderEstimates();
@@ -168,7 +168,8 @@ function renderPlayback() {
   $('deck-status').textContent = holding ? (set?.source === 'pending' ? 'MISSING MUSIC · PLAY SKIPS THIS SLOT' : 'PAUSED · WAITING FOR MANUAL START') : onBreak ? `BREAK · ${(next?.dj || 'NEXT DJ').toUpperCase()} IN ${formatTime(Math.max(0, (engine.breakUntil - Date.now()) / 1000))}`
     : loadingSet ? `GETTING ${loadingSet.dj.toUpperCase()} READY` : busy || engine.phase === 'loading' ? 'GETTING THE MUSIC READY' : set ? playing ? 'LIVE FROM THE BOOTH' : engine.phase === 'finished' ? 'SET FINISHED' : engine.phase === 'stopped' ? 'STOPPED · PLAY TO RESTART THIS SET' : engine.phase === 'error' && engine.resumable ? 'STOPPED · PLAY TO PICK UP WHERE IT LEFT OFF' : 'TAKING A BREATHER' : 'READY WHEN YOU ARE';
   $('source-label').textContent = set ? ({pause:'LIVE EVENT',pending:'NEEDS MUSIC',spotify:'SPOTIFY',youtube:'YOUTUBE',file:'LOCAL AUDIO',soundcheck:'SOUND CHECK'})[set.source] : 'THE BOOTH / 01';
-  if (!set && lineup.sets.length) $('deck-status').textContent = 'READY · ' + lineup.name.toUpperCase();
+  if (engine.announcing && loadingSet) $('deck-status').textContent = 'INTRODUCING · ' + loadingSet.dj.toUpperCase();
+  else if (!set && lineup.sets.length) $('deck-status').textContent = 'READY · ' + lineup.name.toUpperCase();
   $('now-dj').textContent = set ? set.dj : lineup.sets.length ? lineup.name : 'Your night. Your lineup.';
   $('now-title').textContent = set ? set.title || set.filename || (holding ? 'Press Play when it’s time to continue.' : 'Good music, good company.') : lineup.sets.length ? 'Choose a slot or press Play to begin.' : 'Add the first DJ to get things rolling.';
   $('track-meta').hidden = !['spotify', 'youtube'].includes(set?.source) || !engine.trackName;
@@ -376,12 +377,57 @@ $('soundcheck').onclick = async () => {
   try { await saveLineup([...lineup.sets, { id: crypto.randomUUID(), dj: 'Sound check', title: 'Four seconds. A gentle little beat.', source: 'soundcheck' }]); toast('Sound check added.'); }
   catch (error) { showError(error.message); }
 };
+let canAnnounce = false, preview, previewVersion = 0;
+function stopPreview() {
+  previewVersion++;
+  preview?.pause(); preview = null;
+  $('intro-preview').textContent = 'Preview';
+  $('intro-status').textContent = '';
+}
+function introFields() {
+  stopPreview();
+  $('intro-settings').hidden = !$('announce').checked;
+  $('intro-text').placeholder = 'Introducing… ' + ($('dj-input').value.trim() || 'DJ name');
+  $('intro-level').textContent = $('intro-volume').value + '%';
+}
+function prepareIntro(set) {
+  return api('/api/announcement', { method: 'POST', body: JSON.stringify({ dj: set.dj, introText: set.introText }) });
+}
+$('set-dialog').addEventListener('close', stopPreview);
+$('announce').onchange = $('intro-text').oninput = $('dj-input').oninput = introFields;
+$('intro-volume').oninput = () => {
+  $('intro-level').textContent = $('intro-volume').value + '%';
+  if (preview) preview.volume = $('intro-volume').value * $('volume').value / 10000;
+};
+$('intro-preview').onclick = async () => {
+  if (preview) return stopPreview();
+  const version = ++previewVersion;
+  const player = preview = new Audio();
+  $('intro-preview').textContent = 'Stop';
+  $('intro-status').textContent = 'Preparing on this Mac…';
+  try {
+    const dj = $('dj-input').value.trim();
+    if (!dj) throw new Error('Enter the DJ name first.');
+    const clip = await prepareIntro({ dj, introText: $('intro-text').value.trim() });
+    if (version !== previewVersion) return;
+    player.src = endpoint(clip.url);
+    player.volume = $('intro-volume').value * $('volume').value / 10000;
+    player.onended = stopPreview;
+    $('intro-status').textContent = 'Preview · ' + clip.duration.toFixed(1) + ' seconds';
+    await player.play();
+  } catch (error) {
+    if (version !== previewVersion) return;
+    stopPreview(); $('intro-status').textContent = error.message;
+  }
+};
 function sourceChanged() {
   const source = document.querySelector('input[name=source]:checked').value;
   const link = ['spotify', 'youtube'].includes(source);
   $('dj-label').textContent = source === 'pause' ? 'Event name' : 'DJ name';
   $('dj-input').placeholder = source === 'pause' ? 'e.g. Midnight countdown' : 'e.g. DJ Rourou';
   $('link-field').hidden = !link; $('file-field').hidden = source !== 'file';
+  $('intro-field').hidden = !canAnnounce || ['pause','pending'].includes(source);
+  introFields();
   $('shuffle-field').hidden = source !== 'spotify';
   $('spotify-options').hidden = source !== 'spotify' || $('shuffle').checked;
   $('url-input').required = link;
@@ -396,6 +442,9 @@ function openSetForm(id, initialSource = 'spotify') {
   $('spotify-options').open = false; $('shuffle').checked = Boolean(set?.shuffle);
   $('file-label').textContent = set?.filename || 'Choose your mix';
   $('dj-input').value = set?.dj || ''; $('title-input').value = set?.title || '';
+  $('announce').checked = Boolean(set?.announce);
+  $('intro-text').value = set?.introText || '';
+  $('intro-volume').value = set?.introVolume ?? 100;
   $('url-input').value = set?.url || ''; $('final-track-input').value = set?.finalTrack || '';
   document.querySelector(`input[name=source][value="${set?.source === 'soundcheck' ? 'file' : set?.source || initialSource}"]`).checked = true;
   $('form-title').textContent = set ? 'Edit lineup slot' : initialSource === 'pause' ? 'Plan a pause' : 'Who’s on next?';
@@ -425,6 +474,7 @@ $('set-form').onsubmit = async event => {
   const set = { id, dj: $('dj-input').value.trim(), title: $('title-input').value.trim(), source };
   const button = $('save-set'); button.disabled = true; $('form-error').hidden = true;
   try {
+    stopPreview();
     if (!set.dj) throw new Error('Give this DJ a name.');
     if (source === 'spotify') {
       set.url = spotifyUri($('url-input').value);
@@ -444,6 +494,12 @@ $('set-form').onsubmit = async event => {
       } else if (existing?.source === 'file') { set.file = existing.file; set.filename = existing.filename; }
       else if (existing?.source === 'soundcheck') set.source = 'soundcheck';
       else throw new Error('Choose an audio file first.');
+    }
+    if (!canAnnounce && existing?.announce && !['pause','pending'].includes(source)) throw new Error('Edit this announcement on the festival Mac.');
+    if (canAnnounce && $('announce').checked && !['pause','pending'].includes(source)) {
+      button.textContent = 'Preparing announcement…';
+      Object.assign(set, { announce: true, introText: $('intro-text').value.trim(), introVolume: Number($('intro-volume').value) });
+      await prepareIntro(set);
     }
     await saveLineup(existing ? lineup.sets.map(s => s.id === id ? set : s) : [...lineup.sets, set], {}, formRevision);
     $('set-dialog').close(); toast(existing ? 'Set updated.' : `${set.dj} is on the lineup.`);
@@ -539,7 +595,7 @@ document.addEventListener('keydown', event => {
 });
 async function init() {
   try {
-    const bootstrap = await api('/api/bootstrap'); token = bootstrap.token; lineup = bootstrap.lineup; engine = bootstrap.engine || {};
+    const bootstrap = await api('/api/bootstrap'); canAnnounce = bootstrap.announcements; token = bootstrap.token; lineup = bootstrap.lineup; engine = bootstrap.engine || {};
     offline = bootstrap.offline || offline; latestDeck = bootstrap.deck;
     skipsSeenUntil = engine.skipped?.at(-1)?.at || 0; // Earlier skips stay counted on each row, without a fresh notice.
     await claimLease(false); heartbeat = setInterval(() => claim(), 4000);
@@ -567,3 +623,94 @@ async function init() {
   }
 }
 init();
+
+// A separate, synthetic scratch. Never send transport commands to either deck.
+function scratchVoice(context) {
+  const rate = context.sampleRate;
+  const grain = context.createBuffer(1, rate, rate);
+  const samples = grain.getChannelData(0);
+  let phase = 0;
+  for (let i = 0; i < rate; i++) {
+    const t = i / rate;
+    phase += 2 * Math.PI * (145 + 23 * Math.sin(12 * Math.PI * t)) / rate;
+    const buzz = Math.tanh(3 * Math.sin(phase + 0.65 * Math.sin(3 * phase)));
+    samples[i] = (0.48 * buzz + 0.52 * (Math.random() * 2 - 1)) *
+      Math.min(1, i / 200, (rate - i - 1) / 200);
+  }
+  const source = context.createBufferSource();
+  const filter = context.createBiquadFilter();
+  const gain = context.createGain();
+  source.buffer = grain;
+  source.loop = true;
+  filter.type = 'bandpass';
+  filter.Q.value = 1.6;
+  gain.gain.value = 0;
+  source.connect(filter).connect(gain).connect(context.destination);
+  source.start();
+  return {
+    move(speed, volume) {
+      const now = context.currentTime;
+      const amount = Math.min(1, Math.abs(speed) / 10);
+      const pitch = (0.32 + 2.35 * amount) * (speed < 0 ? 0.76 : 1);
+      source.playbackRate.setTargetAtTime(pitch, now, 0.014);
+      filter.frequency.setTargetAtTime(320 + pitch * 850, now, 0.012);
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(0.46 * Math.sqrt(amount) * volume, now, 0.006);
+      // Fade even when the pointer stops moving without being released.
+      gain.gain.setTargetAtTime(0, now + 0.035, 0.017);
+    },
+    stop() {
+      const now = context.currentTime;
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(0, now, 0.008);
+      source.stop(now + 0.06);
+    },
+  };
+}
+
+function installVinyl(record) {
+  let context, drag, rotation = 0;
+  function release(event) {
+    if (!drag || (event?.pointerId != null && drag.id !== event.pointerId)) return;
+    const { voice, id } = drag;
+    drag = null;
+    record.style.animationPlayState = '';
+    record.classList.remove('scratching');
+    if (record.hasPointerCapture(id)) record.releasePointerCapture(id);
+    voice?.stop();
+  }
+  record.addEventListener('pointerdown', event => {
+    if (drag || !ownsPlayback || event.button !== 0 || !event.isPrimary) return;
+    const box = record.getBoundingClientRect();
+    record.setPointerCapture(event.pointerId);
+    record.style.animationPlayState = 'paused';
+    record.classList.add('scratching');
+    drag = { id: event.pointerId, cx: box.left + box.width / 2, cy: box.top + box.height / 2,
+      x: event.clientX, y: event.clientY, time: event.timeStamp };
+    if (window.AudioContext) {
+      context ??= new AudioContext();
+      context.resume().catch(() => {});
+      drag.voice = scratchVoice(context);
+    }
+  });
+  record.addEventListener('pointermove', event => {
+    if (!drag || drag.id !== event.pointerId) return;
+    if (!ownsPlayback) return release();
+    const x = event.clientX - drag.cx, y = event.clientY - drag.cy;
+    const px = drag.x - drag.cx, py = drag.y - drag.cy;
+    // Follow the shortest arc, with a linear gesture near the spindle.
+    const radius = record.offsetWidth / 2;
+    const delta = Math.min(Math.hypot(x, y), Math.hypot(px, py)) < radius * 0.25
+      ? ((x - px) + (y - py)) / radius
+      : Math.atan2(px * y - py * x, px * x + py * y);
+    const dt = Math.max(5, Math.min(45, event.timeStamp - drag.time));
+    drag.x = event.clientX; drag.y = event.clientY; drag.time = event.timeStamp;
+    rotation = (rotation + delta) % (2 * Math.PI);
+    record.style.rotate = rotation + 'rad';
+    drag.voice?.move(delta * 1000 / dt, Number($('volume').value) / 100);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) record.addEventListener(type, release);
+  window.addEventListener('blur', release);
+  window.addEventListener('pagehide', release);
+}
+installVinyl(document.querySelector('.record'));

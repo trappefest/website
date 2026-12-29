@@ -370,3 +370,65 @@ test('removing the break anchor never wraps to the first set', async () => {
   assert.equal(engine.state.phase, 'error');
   assert.equal(browser.calls.length, 0);
 });
+
+test('intro completes before autoplay starts the next deck and does not repeat on resume', async () => {
+  const { engine, sets, spotify, browser } = fixture();
+  let calls = 0;
+  engine.announce = async set => {
+    calls++;
+    assert.equal(set.id, sets[1].id);
+    assert.equal(engine.state.announcing, true);
+    assert.equal(spotify.now, null);
+    assert.equal(browser.now, null);
+  };
+  Object.assign(sets[1], { announce: true, introSeconds: 6 });
+  await engine.start(sets[0].id);
+  spotify.end();
+  await engine.poll();
+  assert.ok(browser.now);
+  assert.equal(engine.state.skipped.length, 0);
+  await engine.command('pause');
+  await engine.command('resume');
+  assert.equal(calls, 1);
+});
+
+test('cancelling an announcement also cancels the pending music', async () => {
+  const { engine, sets, spotify } = fixture();
+  sets[0].announce = true;
+  engine.announce = (_, signal) => new Promise(resolve => signal.addEventListener('abort', resolve));
+  const cancelled = assert.rejects(engine.start(sets[0].id), /cancelled/);
+  await until(() => engine.state.announcing);
+  await engine.cancelLoad();
+  await cancelled;
+  assert.equal(spotify.now, null);
+  assert.equal(engine.state.phase, 'stopped');
+});
+
+test('missing intro reports a skip without losing music and pauses stay silent', async () => {
+  const { engine, sets, spotify } = fixture();
+  for (const set of sets) set.announce = true;
+  sets[1].source = 'pause';
+  engine.announce = async () => { throw new Error('missing'); };
+  await engine.start(sets[0].id);
+  assert.ok(spotify.now);
+  await engine.start(sets[1].id);
+  assert.equal(engine.state.phase, 'hold');
+  assert.equal(engine.state.skipped.length, 1);
+});
+
+test('changing Auto advance during the opening announcement sticks when playback begins', async () => {
+  const { engine, sets, spotify, browser } = fixture();
+  Object.assign(sets[0], { announce: true, introSeconds: 6 });
+  let finish;
+  engine.announce = () => new Promise(resolve => { finish = resolve; });
+  const started = engine.start(sets[0].id, true);
+  await until(() => engine.state.announcing);
+  await engine.command('auto', false);
+  finish();
+  await started;
+  assert.equal(engine.state.autoAdvance, false);
+  spotify.end();
+  await engine.poll();
+  assert.equal(engine.state.phase, 'finished');
+  assert.equal(browser.now, null);
+});

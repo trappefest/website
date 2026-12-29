@@ -30,12 +30,15 @@ test('companion persists a mixed lineup, streams ranges and protects local comma
   const base = `http://127.0.0.1:${port}`;
   await until(async () => { try { return (await fetch(`${base}/api/bootstrap`)).ok; } catch { return false; } });
   const boot = await (await fetch(`${base}/api/bootstrap`)).json();
-  assert.deepEqual(Object.keys(boot).sort(), ['deck', 'engine', 'lineup', 'offline', 'token']);
+  assert.deepEqual(Object.keys(boot).sort(), ['announcements', 'deck', 'engine', 'lineup', 'offline', 'token']);
   const owner = randomUUID();
   const headers = { 'Content-Type': 'application/json', 'X-Booth-Token': boot.token, 'X-Booth-Owner': owner };
   const request = (url, method, value, extra = {}) => fetch(base + url, { method, headers: { ...headers, ...extra }, body: value === undefined ? undefined : JSON.stringify(value) });
   assert.equal((await fetch(base + '/')).status, 200);
   assert.match(await (await fetch(base + '/')).text(), /href="booth\/"/);
+  assert.equal(boot.announcements, globalThis.process.platform === 'darwin');
+  assert.equal((await fetch(base + '/api/announcement', { method: 'POST' })).status, 403);
+  assert.equal((await request('/api/announcement', 'POST', { dj: '[[slnc 500]]' })).status, 400);
   const canonical = await fetch(base + '/booth', { redirect: 'manual' });
   assert.equal(canonical.status, 308); assert.equal(canonical.headers.get('Location'), '/booth/');
   const page = await (await fetch(base + '/booth/')).text();

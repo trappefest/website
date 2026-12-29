@@ -14,8 +14,10 @@ import { MusicAssistant } from './music-assistant.mjs';
 import { SpotifyWeb } from './spotify-web.mjs';
 import { OfflineLibrary } from './offline.mjs';
 
+import { announcements } from './announcements.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.resolve(process.env.BOOTH_DATA_DIR || path.join(root, '.data'));
+const intros = announcements(dataDir);
 const publicDir = root;
 const websiteDir = path.dirname(root);
 const port = Number(process.env.PORT || 4317);
@@ -44,7 +46,7 @@ spotifyWeb.onChange = () => broadcast('offline', offlineStatus());
 const browserDeck = new BrowserDeck();
 const musicAssistant = new MusicAssistant({ dataDir });
 await musicAssistant.init();
-const engine = new BoothEngine({ getLineup: () => lineup, hasController: () => lease && lease.expires > Date.now(),
+const engine = new BoothEngine({ announce: intros.play, getLineup: () => lineup, hasController: () => lease && lease.expires > Date.now(),
   decks: { spotify: new SpotifyDeck(spotifyApp), browser: browserDeck },
   library: { tracksFor: set => library.tracksFor(set) } });
 const library = new OfflineLibrary({ dataDir, root, getLineup: () => ({ sets: lineup.sets.filter(s => s.source !== 'pause') }), musicAssistant, spotify: spotifyApp,
@@ -104,6 +106,16 @@ function cleanSet(set) {
   const title = String(set.title || '').trim().slice(0, 120);
   if (!dj) fail('Give this set a DJ name.');
   const common = { id: set.id, dj, title, source: set.source };
+  if (set.announce === true && ['spotify','youtube','file','soundcheck'].includes(set.source)) {
+    common.announce = true;
+    common.introText = String(set.introText || '').trim();
+    common.introVolume = Number.isInteger(set.introVolume) ? Math.max(0, Math.min(100, set.introVolume)) : 100;
+    // A removed cache file must not block unrelated edits to saved sets.
+    const saved = lineup.sets.find(row => row.id === common.id);
+    if (saved?.announce && saved.dj === dj && saved.introText === common.introText)
+      common.introSeconds = saved.introSeconds;
+    else common.introSeconds = intros.info(common).duration;
+  }
   if (set.source === 'spotify') {
     const uri = spotifyUri(set.url);
     const finalTrack = set.finalTrack ? spotifyUri(set.finalTrack, 'track') : '';
@@ -168,7 +180,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/booth/')) url.pathname = url.pathname.slice('/booth'.length);
     if (url.pathname.startsWith('/api/') && !['GET', 'HEAD'].includes(req.method) && !authorized(req)) fail('Reload the page to reconnect.', 403);
     if (req.method === 'GET' && url.pathname === '/api/bootstrap') {
-      return json(res, 200, { token, lineup, engine: engine.snapshot(), offline: offlineStatus(), deck: browserDeck.desired });
+      return json(res, 200, { token, announcements: process.platform === 'darwin', lineup, engine: engine.snapshot(), offline: offlineStatus(), deck: browserDeck.desired });
     }
     if (req.method === 'POST' && url.pathname === '/api/engine/connect') {
       return json(res, 200, { url: musicAssistant.beginConnection(`http://${req.headers.host}`) });
@@ -307,6 +319,13 @@ const server = http.createServer(async (req, res) => {
       if (switching || (engine.state.phase === 'hold' && !sets.some(s => s.id === engine.state.setId))) engine.resetNight();
       broadcast('lineup', lineup); library.changed(); library.fillLengths();
       return json(res, 200, lineup);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/announcement') {
+      const { key, duration } = await intros.prepare(await body(req));
+      return json(res, 200, { url: '/announcements/' + key + '.wav', duration });
+    }
+    if (['GET','HEAD'].includes(req.method) && /^\/announcements\/[a-f0-9]{64}\.wav$/.test(url.pathname)) {
+      return await serveFile(req, res, intros.file(path.basename(url.pathname, '.wav')));
     }
     if (req.method === 'POST' && url.pathname === '/api/audio') {
       const filename = decodeURIComponent(String(req.headers['x-filename'] || ''));

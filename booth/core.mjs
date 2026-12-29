@@ -47,7 +47,7 @@ function plannedSeconds(title) {
 
 export function startEstimates(sets, metadata, engine, now = Date.now()) {
   const result = new Map();
-  const current = sets.findIndex(set => set.id === engine.setId);
+  const current = sets.findIndex(set => set.id === (engine.announcing ? engine.loadingSetId : engine.setId));
   const manual = set => set.source === 'pause' || set.source === 'pending';
   const gap = (engine.breakSeconds || 0) * 1000;
   let at = now, earliest = false;
@@ -57,7 +57,11 @@ export function startEstimates(sets, metadata, engine, now = Date.now()) {
   };
   if (current >= 0) {
     // During a hold, project from a manual restart right now.
-    if (engine.phase === 'break') at = Math.max(now, engine.breakUntil || now);
+    if (engine.announcing) {
+      at = Math.max(now, engine.introUntil);
+      add(metadata[sets[current].id]?.duration || plannedSeconds(sets[current].title));
+      if (sets[current + 1] && !manual(sets[current + 1])) at += gap;
+    } else if (engine.phase === 'break') at = Math.max(now, engine.breakUntil || now);
     else if (!['finished', 'hold'].includes(engine.phase)) {
       add(engine.setRemaining);
       if (sets[current + 1] && !manual(sets[current + 1])) at += gap;
@@ -67,6 +71,7 @@ export function startEstimates(sets, metadata, engine, now = Date.now()) {
     const set = sets[i];
     const measured = !manual(set) && metadata[set.id]?.duration;
     const seconds = measured || plannedSeconds(set.title);
+    if (!manual(set) && set.announce) add(set.introSeconds);
     result.set(set.id, { at, earliest, seconds, planned: !measured && Boolean(seconds) });
     add(seconds);
     if (!manual(set) && sets[i + 1] && !manual(sets[i + 1])) at += gap;

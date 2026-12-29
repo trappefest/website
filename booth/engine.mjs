@@ -14,8 +14,9 @@ const IDLE_LIMIT = 10000;
 // for Spotify sets, the Booth page for local files and downloaded YouTube audio.
 // Everything plays offline from what "Prepare offline" saved on this laptop.
 export class BoothEngine extends EventEmitter {
-  constructor({ getLineup, hasController, library, decks, pollEvery = 600 }) {
+  constructor({ announce, getLineup, hasController, library, decks, pollEvery = 600 }) {
     super();
+    this.announce = announce;
     this.getLineup = getLineup; this.hasController = hasController; this.library = library; this.decks = decks; this.pollEvery = pollEvery;
     this.lock = Promise.resolve(); this.locked = false; this.waiting = 0; this.load = null; this.commandsInFlight = 0;
     this.deck = null; this.activeTracks = null; this.resumePoint = null;
@@ -87,6 +88,8 @@ export class BoothEngine extends EventEmitter {
     const before = { phase: this.state.phase, error: this.state.error };
     let replacing = false;
     this.load = load;
+    // A host can change Auto advance while the intro is playing.
+    this.pendingAutoAdvance = autoAdvance;
     this.update({ phase: 'loading', loadingSetId: setId, error: null });
     const checkpoint = () => { if (signal.aborted) throw loadCancelled(); };
     const point = resume && this.resumePoint?.setId === setId ? this.resumePoint : null;
@@ -112,12 +115,22 @@ export class BoothEngine extends EventEmitter {
       checkpoint(); replacing = true;
       await this.stopDeck();
       checkpoint();
+      if (set.announce && !point && this.announce) {
+        this.update({ announcing: true, introUntil: Date.now() + set.introSeconds * 1000 });
+        try {
+          await this.announce(set, signal, this.state.volume);
+        } catch {
+          if (!signal.aborted) this.recordSkip(set, 'Announcement', 'Could not play the local introduction.');
+        } finally { this.update({ announcing: false, introUntil: null }); }
+        checkpoint();
+        if (!this.hasController()) throw issue('Reconnect the Booth page before playing.');
+      }
       this.deck = deck; this.activeTracks = tracks;
       const index = point ? Math.min(point.index, tracks.length - 1) : 0;
       const position = point && point.index < tracks.length ? Math.max(0, Math.floor(point.position - 3)) : 0;
       await deck.begin({ tracks, shuffle, context: source.context, volume: this.state.volume, index, position });
       checkpoint();
-      this.update({ setId, failedSetId: null, loadingSetId: null, phase: 'loading', autoAdvance, trackCount: tracks.length,
+      this.update({ setId, failedSetId: null, loadingSetId: null, phase: 'loading', autoAdvance: this.pendingAutoAdvance, trackCount: tracks.length,
         trackIndex: index, trackName: tracks[index].name, duration: tracks[index].duration, position, deck: set.source === 'spotify' ? 'spotify' : 'browser',
         resumable: false, breakUntil: null, completed: this.state.completed.filter(id => id !== setId) });
       this.update({ setRemaining: this.remaining(index, position) });
@@ -161,6 +174,7 @@ export class BoothEngine extends EventEmitter {
   }
   async command(command, value) {
     if (command === 'auto') {
+      if (this.load) this.pendingAutoAdvance = Boolean(value);
       // Switching Auto advance off during a break cancels the next DJ's automatic start.
       this.update({ autoAdvance: Boolean(value), ...(!value && this.state.phase === 'break' && { phase: 'finished', breakUntil: null }) });
       return;
@@ -350,5 +364,5 @@ export class BoothEngine extends EventEmitter {
       catch (error) { if (!error.cancelled && this.state.phase !== 'error') await this.fail(error.message, error); }
     });
   }
-  close() { clearInterval(this.timer); }
+  close() { this.load?.abort(); clearInterval(this.timer); }
 }

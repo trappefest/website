@@ -214,3 +214,19 @@ Select **Shuffle this playlist once** when editing a Spotify set to randomize
 the first track and use Spotify’s native shuffle for the rest. Booth follows
 the queue and stops if Spotify leaves the playlist. The next pause still waits for a manual start. Switching nights
 while a deck is active asks before stopping it.
+
+## Offline DJ announcements on macOS
+
+Edit a playable set with **⋯**, enable **Announce DJ**, then preview and save.
+Leave the text blank for “Introducing… [DJ name]” or write the whole spoken
+line, including any phonetic spelling. Preview uses this tab’s audio output.
+Use it during soundcheck because it can be heard over live music.
+
+Booth renders Dark Electro Mid locally with the installed Daniel voice and
+caches WAVs in `.data/announcements`. Keep that folder with the lineup.
+Voice level scales the Booth volume at the start of the intro. Live intros
+play through the Mac’s default output via afplay, so check the output device
+before the event. Starting a set from the beginning plays its intro after
+any automatic break. Stop cancels both the intro and the pending start.
+Resuming, manual holds and missing-music slots never trigger an intro.
+If the clip cannot play, Booth reports a skip and continues with the music.

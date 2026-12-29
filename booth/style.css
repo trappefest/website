@@ -44,7 +44,19 @@
 .source-picker label{min-width:74px}
 .source-dot.pause{background:var(--orange)}
 
-#shuffle-field:not([hidden]),.spotify-row .verified{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;font-weight:500;cursor:pointer}
-#shuffle-field input,.spotify-row .verified input{width:16px;height:16px;accent-color:var(--green);padding:0;margin:0;flex:none}
+#intro-toggle,#shuffle-field:not([hidden]),.spotify-row .verified{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;font-weight:500;cursor:pointer}
+#intro-toggle input,#shuffle-field input,.spotify-row .verified input{width:16px;height:16px;accent-color:var(--green);padding:0;margin:0;flex:none}
 .spotify-row{flex-wrap:wrap}
 .set-eta{font-size:12px;font-weight:600;line-height:1.45;color:#43543a;letter-spacing:0}
+
+#intro-field{margin:16px 0}
+#intro-settings{padding:4px 14px;border:1px solid currentColor;border-radius:14px}
+.intro-controls,.intro-controls label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.intro-controls label{margin:0;flex:1;font-size:13px}
+.intro-controls input[type=range]{width:90px;padding:0;margin:0;accent-color:var(--green)}
+#intro-preview{border:1px solid currentColor;border-radius:20px;padding:7px 14px;font-size:13px}
+#intro-toggle{flex-wrap:wrap}
+#intro-toggle .optional{position:static;margin-left:auto}
+
+.record{touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
+.record.scratching{cursor:grabbing}
